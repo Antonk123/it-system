@@ -19,13 +19,19 @@ async function operation<T>(mode: IDBTransactionMode, run: (store: IDBObjectStor
     tx.onabort = () => { db.close(); reject(tx.error); };
   });
 }
-export async function readTicketDraft<T>(key: string): Promise<T | null> {
-  const record = await operation<{ expires: number; value: T } | undefined>('readonly', store => store.get(key));
+type DraftRecord<T> = { expires: number; savedAt?: number; value: T };
+export type StoredTicketDraft<T> = { value: T; savedAt?: number };
+/** Utkastet plus tidpunkten det senast skrevs. Poster från före savedAt saknar tidpunkt. */
+export async function readTicketDraftRecord<T>(key: string): Promise<StoredTicketDraft<T> | null> {
+  const record = await operation<DraftRecord<T> | undefined>('readonly', store => store.get(key));
   if (!record) return null;
   if (record.expires < Date.now()) { await deleteTicketDraft(key); return null; }
-  return record.value;
+  return { value: record.value, savedAt: record.savedAt };
 }
-export const writeTicketDraft = (key: string, value: unknown) => operation('readwrite', store => store.put({ expires: Date.now() + TTL, value }, key));
+export const writeTicketDraft = (key: string, value: unknown) => {
+  const now = Date.now();
+  return operation('readwrite', store => store.put({ expires: now + TTL, savedAt: now, value }, key));
+};
 export const deleteTicketDraft = (key: string) => operation('readwrite', store => store.delete(key));
 
 // IndexedDB survives app upgrades. Validate before any React state is restored,

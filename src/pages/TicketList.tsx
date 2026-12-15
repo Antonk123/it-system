@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Link } from 'react-router';
-import { Plus, Download, Upload, LayoutGrid, Columns, Building2, Loader2, Inbox, Ellipsis } from 'lucide-react';
+import { Plus, Download, Upload, LayoutGrid, Columns, Building2, Loader2, Inbox, Ellipsis, Check } from 'lucide-react';
 import { useTickets } from '@/hooks/useTickets';
 import { useUsers } from '@/hooks/useUsers';
 import { useCompanies } from '@/hooks/useCompanies';
@@ -15,6 +15,8 @@ import { ImportDialog } from '@/components/ImportDialog';
 import { UnifiedFilterBar } from '@/components/UnifiedFilterBar';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { ticketViews } from '@/lib/ticketNavigation';
 import { PriorityBadge } from '@/components/PriorityBadge';
 import { StatusBadge } from '@/components/StatusBadge';
 import { TicketStatus } from '@/types/ticket';
@@ -44,6 +46,7 @@ const TicketList = () => {
   } = useTicketListNavigation(50);
   const [compactView, setCompactView] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [viewMode, setViewMode] = useState<'table' | 'kanban'>(() => {
     const saved = safeStorage.getItem('ticket_view_mode');
     return (saved as 'table' | 'kanban') || 'table';
@@ -79,9 +82,15 @@ const TicketList = () => {
   const handleStatusChange = useCallback(async (ticketId: string, status: TicketStatus) => {
     try {
       await updateTicket(ticketId, { status });
-      toast.success(`Status uppdaterad till ${STATUS_LABELS[status]}`);
+      if (selectedStatuses.includes(status)) {
+        toast.success(`Status uppdaterad till ${STATUS_LABELS[status]}`);
+      } else {
+        // Kortet försvinner ur aktuell flik: tala om var det finns nu.
+        const destination = ticketViews.find(view => (view.statuses as readonly TicketStatus[]).includes(status));
+        toast.success(`Ärendet flyttades till ${STATUS_LABELS[status]} och visas under ${destination?.label ?? STATUS_LABELS[status]}.`);
+      }
     } catch { /* Mutationen visar felet. */ }
-  }, [updateTicket]);
+  }, [updateTicket, selectedStatuses]);
 
   const handleBulkAction = useCallback(async (ids: string[], updates: { status?: TicketStatus; priority?: string; category_id?: string | null }) => {
     try {
@@ -133,62 +142,62 @@ const TicketList = () => {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <details className="relative">
-              <Button asChild variant="outline" className="min-h-11 cursor-pointer list-none [&::-webkit-details-marker]:hidden">
-                <summary><Ellipsis aria-hidden="true" />Mer</summary>
-              </Button>
-              <div className="absolute right-0 z-20 mt-2 flex w-64 flex-col gap-2 rounded-md border bg-popover p-3 shadow-md">
-            {/* Kanban has no mobile-optimized layout yet — the card list below
-                is the only view on narrow screens, so the toggle that switches
-                between two desktop-only views has nothing to do there. */}
-            <div className="hidden md:flex items-center gap-2">
-              <Button
-                variant={viewMode === 'table' ? 'default' : 'outline'}
-                size="sm"
-                onClick={() => setViewMode(viewMode === 'table' ? 'kanban' : 'table')}
-                className="h-8 gap-2"
-              >
-                {viewMode === 'table' ? (
-                  <>
-                    <LayoutGrid className="w-4 h-4" />
-                    Kanban
-                  </>
-                ) : (
-                  <>
-                    <Columns className="w-4 h-4" />
-                    Tabell
-                  </>
-                )}
-              </Button>
-              {viewMode === 'table' && (
+            <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+              <PopoverTrigger asChild>
+                <Button variant="outline" className="min-h-11"><Ellipsis aria-hidden="true" />Mer</Button>
+              </PopoverTrigger>
+              {/* collisionPadding håller menyn inom skärmen även när "Mer" ligger längst till vänster (375 px). */}
+              <PopoverContent align="end" collisionPadding={16} className="flex w-64 max-w-[calc(100vw-2rem)] flex-col gap-2 p-3">
+                {/* Kanban has no mobile-optimized layout yet — the card list below
+                    is the only view on narrow screens, so the toggle that switches
+                    between two desktop-only views has nothing to do there. */}
+                <div role="group" aria-label="Vy" className="hidden md:flex flex-col gap-2">
+                  <div className="flex gap-2">
+                    {([['table', 'Tabell', Columns], ['kanban', 'Kanban', LayoutGrid]] as const).map(([mode, label, Icon]) => (
+                      <Button
+                        key={mode}
+                        variant={viewMode === mode ? 'default' : 'outline'}
+                        size="sm"
+                        aria-pressed={viewMode === mode}
+                        onClick={() => { setViewMode(mode); setMoreOpen(false); }}
+                        className="h-8 flex-1 gap-2"
+                      >
+                        {viewMode === mode ? <Check className="w-4 h-4" aria-hidden="true" /> : <Icon className="w-4 h-4" aria-hidden="true" />}
+                        {label}
+                      </Button>
+                    ))}
+                  </div>
+                  {viewMode === 'table' && (
+                    <Button
+                      variant={compactView ? 'default' : 'outline'}
+                      size="sm"
+                      aria-pressed={compactView}
+                      onClick={() => { setCompactView((prev) => !prev); setMoreOpen(false); }}
+                      className="h-8 gap-2"
+                    >
+                      {compactView && <Check className="w-4 h-4" aria-hidden="true" />}
+                      Kompakt vy
+                    </Button>
+                  )}
+                </div>
                 <Button
                   variant="outline"
-                  size="sm"
-                  onClick={() => setCompactView((prev) => !prev)}
-                  className="h-11 md:h-8"
+                  onClick={() => { setMoreOpen(false); void handleExport(); }}
+                  className="min-h-11 gap-2 md:min-h-10"
                 >
-                  {compactView ? 'Standardvy' : 'Kompakt vy'}
+                  <Download className="w-4 h-4" />
+                  Exportera
                 </Button>
-              )}
-            </div>
-            <Button
-              variant="outline"
-              onClick={handleExport}
-              className="gap-2"
-            >
-              <Download className="w-4 h-4" />
-              Exportera
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => setImportDialogOpen(true)}
-              className="gap-2"
-            >
-              <Upload className="w-4 h-4" />
-              Importera
-            </Button>
-              </div>
-            </details>
+                <Button
+                  variant="outline"
+                  onClick={() => { setMoreOpen(false); setImportDialogOpen(true); }}
+                  className="min-h-11 gap-2 md:min-h-10"
+                >
+                  <Upload className="w-4 h-4" />
+                  Importera
+                </Button>
+              </PopoverContent>
+            </Popover>
             <Link to="/tickets/new">
               <Button className="gap-2">
                 <Plus className="w-4 h-4" />
@@ -366,6 +375,7 @@ const TicketList = () => {
                     )}
                   </>
                 ) : (
+                  <>
                   <Suspense fallback={
                     <div className="flex items-center justify-center py-16">
                       <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
@@ -374,8 +384,19 @@ const TicketList = () => {
                     <KanbanView
                       tickets={tickets}
                       onStatusChange={handleStatusChange}
+                      onTicketClick={handleTicketClick}
                     />
                   </Suspense>
+                  {pagination && pagination.totalPages > 1 && (
+                    <PaginationControls
+                      currentPage={pagination.page}
+                      totalPages={pagination.totalPages}
+                      pageSize={pageSize}
+                      onPageChange={handlePageChange}
+                      onPageSizeChange={handlePageSizeChange}
+                    />
+                  )}
+                  </>
                 )}
               </div>
             </div>
