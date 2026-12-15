@@ -207,6 +207,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   const senderName = matchingProfile?.name || selfContact?.name || currentUser?.email || '';
   const imageState = useTicketImages();
   const submitLock = useRef(false);
+  const titleRef = useRef<HTMLInputElement>(null);
   const restoredDraft = useRef(false);
   const [imageBusy, setImageBusy] = useState(0);
   const onImageBusyChange = useCallback((busy: boolean) => setImageBusy(count => Math.max(0, count + (busy ? 1 : -1))), []);
@@ -227,7 +228,6 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     });
   }, [supportMode, supportContentPresent]);
   const draft = useTicketDraft(`user:${currentUser?.id}:ticket:${id || (supportMode ? 'support' : 'new')}`, draftValue, (hasUnsavedChanges || !!failedUploads), saved => {
-    if (location.state?.cloneData) return;
     restoredDraft.current = true;
     populatedTicketIdRef.current = id || null;
     setPopulatedId(id || null);
@@ -236,10 +236,11 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     setFailedUploads(saved.failedUploads || null);
     setPendingFiles(saved.pendingFiles); setPendingChecklistItems(saved.pendingChecklistItems);
   }, {
-    // Redigering: ett utkast äldre än ärendets updated_at har en kollega redan gjort inaktuellt.
-    // Beslutet väntar tills ärendet är laddat.
-    hold: isEditing && !existingTicket,
-    staleBefore: isEditing && existingTicket ? existingTicket.updatedAt.getTime() : null,
+    // Redigering: utkastet jämförs mot ärendets serverversion (updated_at), inte mot någon klocka, och
+    // beslutet väntar tills ärendet är laddat. Klon: det befintliga utkastet lämnas orört.
+    hold: isEditing && !ticketDetailRow,
+    base: isEditing ? ticketDetailRow?.updated_at : undefined,
+    skip: !isEditing && !!location.state?.cloneData,
   });
   useEffect(() => {
     if (imageBusy || !draft.ready) return;
@@ -744,7 +745,15 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     } else {
       setFormData(EMPTY_FORM_DATA);
     }
+    titleRef.current?.focus();
+    toast.success('Utkastet slängdes');
     await discarding;
+  };
+
+  const handleRestorePendingDraft = () => {
+    draft.restorePending();
+    titleRef.current?.focus();
+    toast.success('Utkastet återställdes');
   };
 
   const handleNavigateBack = async () => {
@@ -933,14 +942,24 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
           <form onSubmit={handleSubmit} noValidate={supportMode}>
             <fieldset disabled={isSubmitting} className="min-w-0 space-y-4">
             {supportError && <div ref={supportErrorRef} role="alert" tabIndex={-1} className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">{supportError}</div>}
-            {draft.restored && (
-              <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-4 py-3 text-sm">
-                <span>Ett sparat utkast har återställts.</span>
-                <Button type="button" variant="outline" size="sm" className="min-h-11 md:min-h-8" onClick={() => void handleDiscardDraft()}>
-                  Släng utkastet
-                </Button>
-              </div>
-            )}
+            {/* Alltid monterad så att skärmläsare läser upp texten när den dyker upp. */}
+            <div role="status">
+              {(draft.restored || draft.pendingDraft) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-4 py-3 text-sm">
+                  <span>{draft.restored ? 'Ett sparat utkast har återställts.' : 'Det finns ett sparat utkast från innan ärendet ändrades.'}</span>
+                  <span className="flex flex-wrap gap-2">
+                    {draft.pendingDraft && (
+                      <Button type="button" variant="outline" size="sm" className="min-h-11 md:min-h-8" onClick={handleRestorePendingDraft}>
+                        Återställ utkastet
+                      </Button>
+                    )}
+                    <Button type="button" variant="outline" size="sm" className="min-h-11 md:min-h-8" onClick={() => void handleDiscardDraft()}>
+                      Släng utkastet
+                    </Button>
+                  </span>
+                </div>
+              )}
+            </div>
             {draft.restoreError && <p role="alert" className="text-sm text-destructive">Det sparade utkastet kunde inte återställas. Du kan fylla i ett nytt ärende.</p>}
             {draft.storageError && <p role="alert" className="text-sm text-destructive">Utkastet kan inte sparas på den här enheten. Håll sidan öppen tills ärendet sparats.</p>}
 
@@ -985,6 +1004,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
                 <Label htmlFor="title">{supportMode ? "Kort rubrik *" : "Titel *"}</Label>
                 <Input
                   id="title"
+                  ref={titleRef}
                   value={formData.title}
                   onChange={(e) => { setFormData({ ...formData, title: e.target.value }); setErrors(prev => { const p = { ...prev }; delete p['title']; return p; }); }}
                   placeholder="Kort beskrivning av problemet"

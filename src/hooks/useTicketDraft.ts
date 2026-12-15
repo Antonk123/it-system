@@ -4,51 +4,67 @@ import { registerUnsavedWork } from '@/registerSW';
 import type { StoredTicketDraft } from '@/lib/ticketDraft';
 
 interface DraftOptions {
-  /** Redigering: ett utkast sparat före denna tidpunkt (ms) är äldre än serverns version och kastas. */
-  staleBefore?: number | null;
-  /** Vänta med att avgöra utkastet tills serverns version är känd. */
+  /**
+   * Redigering: ärendets serverversion (`updated_at`) som formuläret fylls i från. Ett utkast med samma
+   * bas återställs; ett med annan (eller saknad) bas raderas aldrig tyst utan väntar på användarens val.
+   * Utelämnad (nytt ärende): utkastet återställs alltid.
+   */
+  base?: string;
+  /** Vänta med att avgöra utkastet tills serverversionen är känd. */
   hold?: boolean;
+  /** Klon: återställ inget, spara inget och rör inte det befintliga utkastet. */
+  skip?: boolean;
 }
 
 export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore: (value: T) => void, options: DraftOptions = {}) {
-  const { staleBefore = null, hold = false } = options;
+  const { base, hold = false, skip = false } = options;
   const [ready, setReady] = useState(false);
   const [restored, setRestored] = useState(false);
+  // Ett utkast från en annan serverversion som användaren ännu inte har valt för.
+  const [pendingDraft, setPendingDraft] = useState(false);
   const [restoreError, setRestoreError] = useState(false);
   const [storageError, setStorageError] = useState(false);
   const [loaded, setLoaded] = useState<{ draft: StoredTicketDraft<T> | null } | null>(null);
   const restoreRef = useRef(restore); restoreRef.current = restore;
   const latest = useRef(value); latest.current = value;
+  const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
   const cleared = useRef(false);
   const hadContent = useRef(false);
+  const pendingValue = useRef<T | null>(null);
+  const writeBase = useRef<string | undefined>(undefined);
+  const skipRef = useRef(skip); skipRef.current = skip;
   const queue = useRef(Promise.resolve<unknown>(undefined));
   useEffect(() => {
     let active = true;
     cleared.current = false;
+    if (skipRef.current) { setLoaded({ draft: null }); return () => { active = false; }; }
     readTicketDraftRecord<T>(key).then(draft => { if (active) setLoaded({ draft }); })
       .catch(() => { if (active) { setStorageError(true); setLoaded({ draft: null }); } });
     return () => { active = false; };
   }, [key]);
-  // Avgörandet tas först när (vid redigering) serverns version är laddad, så att ett
-  // utkast som en kollega redan gjort inaktuellt aldrig skriver över serverns värden.
+  // Avgörandet tas först när (vid redigering) serverversionen är laddad.
   useEffect(() => {
     if (!loaded || hold) return;
     const { draft } = loaded;
     setLoaded(null);
+    writeBase.current = base;
     if (draft) {
       if (!isValidTicketDraft(draft.value)) setRestoreError(true);
-      else if (staleBefore != null && (draft.savedAt == null || draft.savedAt < staleBefore)) {
-        void deleteTicketDraft(key).catch(() => setStorageError(true));
+      else if (base !== undefined && draft.baseVersion !== base) {
+        pendingValue.current = draft.value; setPendingDraft(true);
       } else {
         hadContent.current = true; restoreRef.current(draft.value); setRestored(true);
       }
     }
     setReady(true);
-  }, [loaded, hold, staleBefore, key]);
+  }, [loaded, hold, base, key]);
   const save = useCallback(() => {
-    if (cleared.current) return;
+    if (cleared.current || skipRef.current) return;
     const snapshot = latest.current;
-    queue.current = queue.current.then(() => writeTicketDraft(key, snapshot)).catch(() => setStorageError(true));
+    const version = writeBase.current;
+    // Användaren har börjat skriva utan att välja: det gamla utkastet ersätts av det nya.
+    if (pendingValue.current) { pendingValue.current = null; setPendingDraft(false); }
+    queue.current = queue.current.then(() => writeTicketDraft(key, snapshot, version)).catch(() => setStorageError(true));
   }, [key]);
   useEffect(() => {
     if (!ready) return;
@@ -73,7 +89,7 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
   }, [key]);
   const resume = useCallback(() => { cleared.current = false; }, []);
   /**
-   * Släng ett återställt utkast: radera det och sluta spara tills formuläret har
+   * Släng utkastet (återställt eller väntande): radera det och sluta spara tills formuläret har
    * återställts (dirty blir false) — annars skulle det halvt återställda formuläret
    * hinna skrivas tillbaka som ett nytt utkast.
    */
@@ -82,14 +98,27 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
     cleared.current = true;
     discarding.current = true;
     hadContent.current = false;
+    pendingValue.current = null;
     setRestored(false);
+    setPendingDraft(false);
     await queue.current;
     await deleteTicketDraft(key).catch(() => setStorageError(true));
+    if (!dirtyRef.current) { discarding.current = false; cleared.current = false; }
   }, [key]);
   useEffect(() => {
     if (dirty || !discarding.current) return;
     discarding.current = false;
     cleared.current = false;
   }, [dirty, restored]);
-  return { ready, restored, storageError, restoreError, clear, resume, discard };
+  /** Tillämpa ett väntande utkast från en annan serverversion (användaren valde "Återställ utkastet"). */
+  const restorePending = useCallback(() => {
+    const draft = pendingValue.current;
+    if (!draft) return;
+    pendingValue.current = null;
+    hadContent.current = true;
+    restoreRef.current(draft);
+    setPendingDraft(false);
+    setRestored(true);
+  }, []);
+  return { ready, restored, pendingDraft, storageError, restoreError, clear, resume, discard, restorePending };
 }

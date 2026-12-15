@@ -11,9 +11,9 @@ IT-Ticket levereras rullande från `main` (en instans per deployment). Sektionen
 ## [Orutinerat]
 
 ### Ärenden och backup (2026-12-16)
-- Backup hoppar över filreferenser som redan saknas på disk och varnar med antal och högst fem filnamn. Filer som försvinner efter kontrollen gör fortfarande backupen ofullständig.
-- Betrodda e-postsvar öppnar lösta och stängda ärenden igen. Svar via Navets portal öppnar lösta ärenden; stängda ärenden är fortsatt spärrade där. Statusbytet historikförs och skickas som webhook.
-- Svar på otilldelade ärenden skickar push till personalen. Ärenden från publika formuläret och Navets portal historikförs och skickar skapandewebhook och personalnotis.
+- Backup hoppar över filreferenser som saknades redan före databaskopian och som fortfarande saknas, och varnar med antal och högst fem filnamn (högst 80 tecken var). Filer som fanns före kopian eller som laddats upp efter den krävs fortfarande och gör backupen ofullständig om de saknas i arkivet. Saknas uppladdningsmappen helt, eller kan den inte läsas, misslyckas backupen om databasen refererar till filer. Överstiger saknade bilagor och logotyp max(5, 10 % av bilageraderna) avbryts backupen med en uppmaning att kontrollera uppladdningsvolymen; saknade bilder i rik text räknas inte in.
+- Betrodda e-postsvar öppnar lösta och stängda ärenden igen. Svar via Navets portal öppnar lösta ärenden; stängda ärenden är fortsatt spärrade där. Statusbytet historikförs och skickas som webhook. Ett eget portalsvar som öppnar ärendet blir inte en oläst uppdatering för den som skrev det.
+- Publika svar på otilldelade ärenden skickar push till personalen; interna anteckningar från overifierade avsändare gör det inte. Ärenden från publika formuläret och Navets portal historikförs och skickar skapandewebhook och personalnotis.
 - Redigeringsformuläret kan ta bort handläggare och företag. Utkast som är äldre än ärendets senaste ändring kastas, och ett återställt utkast visas med knappen "Släng utkastet".
 - En sparad bilaga tas bort först efter bekräftelse.
 - Kanban har sidnumrering och behåller flik, filter och sökning när man går tillbaka från ett ärende.

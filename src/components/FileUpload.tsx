@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Upload, X, FileText, Image, File, Loader2 } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import {
@@ -54,6 +54,25 @@ export const FileUpload = ({
   compact = false,
 }: FileUploadProps) => {
   const inputRef = useRef<HTMLInputElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const uploadButtonRef = useRef<HTMLButtonElement>(null);
+  // Efter en bekräftad borttagning försvinner knappen som hade fokus. Vi minns vart fokus ska hamna
+  // och flyttar dit när bilagan faktiskt är borta (borttagningen är asynkron).
+  const focusAfterRemove = useRef<{ id: string; nextId: string | null } | null>(null);
+  useEffect(() => {
+    const pending = focusAfterRemove.current;
+    if (!pending || attachments.some(a => a.id === pending.id)) return;
+    focusAfterRemove.current = null;
+    const next = pending.nextId
+      ? containerRef.current?.querySelector<HTMLElement>(`[data-remove-attachment="${CSS.escape(pending.nextId)}"]`)
+      : null;
+    (next ?? uploadButtonRef.current)?.focus();
+  }, [attachments]);
+  const confirmRemoveAttachment = (attachment: TicketAttachment) => {
+    const index = attachments.findIndex(a => a.id === attachment.id);
+    focusAfterRemove.current = { id: attachment.id, nextId: (attachments[index + 1] ?? attachments[index - 1])?.id ?? null };
+    onRemoveAttachment(attachment);
+  };
   const [isDragging, setIsDragging] = useState(false);
 
   // Filter out oversized files and toast per rejection. Returns the surviving
@@ -108,7 +127,7 @@ export const FileUpload = ({
   };
 
   return (
-    <div className="space-y-3">
+    <div ref={containerRef} className="space-y-3">
       {/* Upload Area */}
       <div
         className={cn(
@@ -132,6 +151,7 @@ export const FileUpload = ({
         {!compact && <Upload className="w-8 h-8 mx-auto mb-2 text-muted-foreground" />}
         {!compact && <p className="text-sm text-muted-foreground mb-2">Dra och släpp filer här, eller</p>}
         <Button
+          ref={uploadButtonRef}
           type="button"
           variant="outline"
           size="sm"
@@ -196,6 +216,7 @@ export const FileUpload = ({
                       className="h-11 w-11 md:h-8 md:w-8 text-destructive"
                       disabled={disabled}
                       aria-label="Ta bort bilaga"
+                      data-remove-attachment={attachment.id}
                     >
                       <X className="w-4 h-4" />
                     </Button>
@@ -212,7 +233,7 @@ export const FileUpload = ({
                       <AlertDialogAction
                         type="button"
                         className={buttonVariants({ variant: 'destructive' })}
-                        onClick={() => onRemoveAttachment(attachment)}
+                        onClick={() => confirmRemoveAttachment(attachment)}
                       >
                         Ta bort
                       </AlertDialogAction>

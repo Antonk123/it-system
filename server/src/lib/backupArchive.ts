@@ -21,8 +21,11 @@ function hasColumn(db: DatabaseType, table: string, column: string): boolean {
     .some(info => info.name === column);
 }
 
-/** Relative paths (forward slashes) of every upload file present right now. */
-function listUploadFiles(uploadDir: string): Set<string> {
+/**
+ * Relative paths (forward slashes) of every upload file present right now, or null when the
+ * uploads directory does not exist or cannot be read (a missing volume must not look like "no files").
+ */
+function listUploadFiles(uploadDir: string): Set<string> | null {
   const files = new Set<string>();
   const walk = (directory: string) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -33,35 +36,53 @@ function listUploadFiles(uploadDir: string): Set<string> {
       }
     }
   };
-  if (existsSync(uploadDir)) walk(uploadDir);
+  try {
+    walk(uploadDir);
+  } catch {
+    return null;
+  }
   return files;
 }
 
+const MIN_TOLERATED_STALE_ATTACHMENTS = 5;
+const STALE_EXAMPLE_LENGTH = 80;
+
 /**
  * `existedBeforeSnapshot` is listed immediately BEFORE the database snapshot is taken.
- * A reference is stale (skipped + warned) only if its file was already absent then; a file
- * that existed before the snapshot and is gone from the archive must still fail the backup.
+ * A reference is stale (skipped + warned) only if its file was absent then AND is still absent
+ * now; a file that existed before the snapshot, or appeared after the listing, is required and
+ * must be in the archive. Stale attachment/logo references are only tolerated up to
+ * max(5, 10% of the attachment rows): beyond that the uploads volume is probably missing or
+ * wiped and a "successful" backup would let retention purge the last good ones. Stale references
+ * found only in rich text never count toward that limit.
  */
-function requiredUploadEntries(db: DatabaseType, uploadDir: string, existedBeforeSnapshot: Set<string>): Set<string> {
+function requiredUploadEntries(db: DatabaseType, uploadDir: string, existedBeforeSnapshot: Set<string> | null): Set<string> {
   const entries = new Set<string>();
-  const missing = new Set<string>();
-  const add = (filename: string) => {
+  const staleTracked = new Set<string>();
+  const staleRichText = new Set<string>();
+  const add = (filename: string, tracked: boolean) => {
     const path = resolveUploadPath(uploadDir, filename);
     if (!path) throw new Error('Backupen innehåller en ogiltig filreferens');
+    if (!existedBeforeSnapshot) {
+      throw new Error('Backup-ZIP:en är ofullständig: uppladdningsmappen saknas eller kan inte läsas men databaskopian refererar till filer. Kontrollera uppladdningsvolymen.');
+    }
     const entry = relative(uploadDir, path).replaceAll('\\', '/');
-    if (existedBeforeSnapshot.has(entry)) entries.add(`data/uploads/${entry}`);
-    else missing.add(entry);
+    const existsNow = existsSync(path) && statSync(path).isFile();
+    if (existedBeforeSnapshot.has(entry) || existsNow) entries.add(`data/uploads/${entry}`);
+    else (tracked ? staleTracked : staleRichText).add(entry);
   };
+  let attachmentRows = 0;
   if (hasColumn(db, 'ticket_attachments', 'file_path')) {
     for (const file of db.prepare('SELECT file_path FROM ticket_attachments').all() as { file_path: string }[]) {
-      add(file.file_path);
+      attachmentRows++;
+      add(file.file_path, true);
     }
   }
   for (const [table, column] of RICH_TEXT_COLUMNS) {
     // Older snapshots can predate a table/column. Identifiers are fixed above.
     if (!hasColumn(db, table, column)) continue;
     for (const row of db.prepare(`SELECT ${column} AS content FROM ${table}`).iterate() as Iterable<{ content: string | null }>) {
-      for (const match of (row.content || '').matchAll(/\/api\/kb\/images\/(kb-[^/?#"'\s<>]+)/gi)) add(match[1]);
+      for (const match of (row.content || '').matchAll(/\/api\/kb\/images\/(kb-[^/?#"'\s<>]+)/gi)) add(match[1], false);
     }
   }
   if (hasColumn(db, 'app_settings', 'value')) {
@@ -69,12 +90,22 @@ function requiredUploadEntries(db: DatabaseType, uploadDir: string, existedBefor
     if (logo?.value) {
       const logoPath = resolveUploadPath(join(uploadDir, 'branding'), logo.value);
       if (!logoPath) throw new Error('Backupen innehåller en ogiltig logotypreferens');
-      add(relative(uploadDir, logoPath));
+      add(relative(uploadDir, logoPath), true);
     }
   }
-  if (missing.size > 0) logger.warn('Backup skipped missing referenced uploads', {
-    count: missing.size, examples: [...missing].slice(0, 5),
+  // A path that is stale for rich text but tracked via an attachment/logo counts as tracked.
+  for (const entry of staleTracked) staleRichText.delete(entry);
+  const stale = new Set([...staleTracked, ...staleRichText]);
+  if (stale.size > 0) logger.warn('Backup skipped missing referenced uploads', {
+    count: stale.size,
+    examples: [...stale].slice(0, 5).map(name => name.slice(0, STALE_EXAMPLE_LENGTH)),
   });
+  const tolerated = Math.max(MIN_TOLERATED_STALE_ATTACHMENTS, Math.floor(attachmentRows * 0.1));
+  if (staleTracked.size > tolerated) {
+    throw new Error(
+      `Backupen avbröts: ${staleTracked.size} bifogade filer och logotyper som databasen refererar till saknas i uppladdningsmappen (högst ${tolerated} tolereras). Kontrollera att uppladdningsvolymen är monterad och komplett innan backupen körs igen.`,
+    );
+  }
   return entries;
 }
 

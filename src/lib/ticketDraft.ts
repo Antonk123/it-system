@@ -19,19 +19,20 @@ async function operation<T>(mode: IDBTransactionMode, run: (store: IDBObjectStor
     tx.onabort = () => { db.close(); reject(tx.error); };
   });
 }
-type DraftRecord<T> = { expires: number; savedAt?: number; value: T };
-export type StoredTicketDraft<T> = { value: T; savedAt?: number };
-/** Utkastet plus tidpunkten det senast skrevs. Poster från före savedAt saknar tidpunkt. */
+type DraftRecord<T> = { expires: number; baseVersion?: string | null; value: T };
+/**
+ * baseVersion: vid redigering ärendets serverversion (`updated_at`) som formuläret fylldes i från.
+ * Servern är sanningen — ingen klocka på klienten jämförs mot serverns.
+ */
+export type StoredTicketDraft<T> = { value: T; baseVersion?: string | null };
 export async function readTicketDraftRecord<T>(key: string): Promise<StoredTicketDraft<T> | null> {
   const record = await operation<DraftRecord<T> | undefined>('readonly', store => store.get(key));
   if (!record) return null;
   if (record.expires < Date.now()) { await deleteTicketDraft(key); return null; }
-  return { value: record.value, savedAt: record.savedAt };
+  return { value: record.value, baseVersion: record.baseVersion };
 }
-export const writeTicketDraft = (key: string, value: unknown) => {
-  const now = Date.now();
-  return operation('readwrite', store => store.put({ expires: now + TTL, savedAt: now, value }, key));
-};
+export const writeTicketDraft = (key: string, value: unknown, baseVersion?: string | null) =>
+  operation('readwrite', store => store.put({ expires: Date.now() + TTL, baseVersion: baseVersion ?? null, value }, key));
 export const deleteTicketDraft = (key: string) => operation('readwrite', store => store.delete(key));
 
 // IndexedDB survives app upgrades. Validate before any React state is restored,

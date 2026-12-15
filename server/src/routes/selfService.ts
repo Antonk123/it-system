@@ -200,6 +200,8 @@ router.post(
     const id = randomUUID(),
       now = new Date().toISOString();
     const reopened = db.transaction(() => {
+      // The requester's own reply must not become an unread update for themselves.
+      const wasRead = supportUpdates(identity, req.params.id)[0]?.unread === false;
       db.prepare(
         "INSERT INTO ticket_comments (id,ticket_id,user_id,content,is_internal,created_at,updated_at) VALUES (?,?,?,?,0,?,?)",
       ).run(id, req.params.id, getSystemUserId(), content, now, now);
@@ -215,7 +217,14 @@ router.post(
         now,
         req.params.id,
       );
-      return ticket.status === 'resolved' ? reopenTicketOnReply(req.params.id, now) : null;
+      const result = ticket.status === 'resolved' ? reopenTicketOnReply(req.params.id, now) : null;
+      // Reopening writes a status history row, which changes the revision. Acknowledge it for
+      // this requester, but only if they had nothing unread before: older unread updates stay unread.
+      if (result && wasRead) {
+        db.prepare("UPDATE support_ticket_owners SET read_revision=? WHERE ticket_id=? AND issuer=? AND subject=?")
+          .run(supportUpdates(identity, req.params.id)[0].revision, req.params.id, identity.issuer, identity.subject);
+      }
+      return result;
     })();
     if (reopened) {
       void dispatchWebhook('ticket.status_changed', {

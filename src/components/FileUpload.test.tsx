@@ -45,4 +45,46 @@ describe('FileUpload borttagning', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(props.onRemovePending).toHaveBeenCalledWith(0);
   });
+
+  describe('fokus efter borttagning', () => {
+    const files = ['a1', 'a2', 'a3'].map(id => ({ id, fileName: `${id}.pdf`, fileType: 'application/pdf', fileSize: 10 }) as TicketAttachment);
+    const removeAndConfirm = async (index: number) => {
+      fireEvent.click(screen.getAllByRole('button', { name: 'Ta bort bilaga' })[index]);
+      fireEvent.click(await screen.findByRole('button', { name: 'Ta bort' }));
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    };
+    const renderList = (attachments: TicketAttachment[]) => (
+      <FileUpload attachments={attachments} pendingFiles={[]} onFilesSelect={vi.fn()} onRemovePending={vi.fn()} onRemoveAttachment={vi.fn()} />
+    );
+
+    it('flyttas till nästa bilagas ta bort-knapp', async () => {
+      const { rerender } = render(renderList(files));
+      await removeAndConfirm(0);
+      rerender(renderList(files.slice(1)));
+      await waitFor(() => expect(screen.getAllByRole('button', { name: 'Ta bort bilaga' })[0]).toHaveFocus());
+      expect(screen.getAllByRole('button', { name: 'Ta bort bilaga' })).toHaveLength(2);
+    });
+
+    it('flyttas till föregående när den sista bilagan tas bort', async () => {
+      const { rerender } = render(renderList(files));
+      await removeAndConfirm(2);
+      rerender(renderList(files.slice(0, 2)));
+      await waitFor(() => expect(screen.getAllByRole('button', { name: 'Ta bort bilaga' })[1]).toHaveFocus());
+    });
+
+    it('flyttas till uppladdningsknappen när inga bilagor återstår', async () => {
+      const { rerender } = render(renderList(files.slice(0, 1)));
+      await removeAndConfirm(0);
+      rerender(renderList([]));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Bläddra filer' })).toHaveFocus());
+    });
+
+    it('rör inte fokus om borttagningen misslyckas och bilagan finns kvar', async () => {
+      const { rerender } = render(renderList(files.slice(0, 2)));
+      await removeAndConfirm(0);
+      rerender(renderList(files.slice(0, 2)));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(screen.getByRole('button', { name: 'Bläddra filer' })).not.toHaveFocus();
+    });
+  });
 });

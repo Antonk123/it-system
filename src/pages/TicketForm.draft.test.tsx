@@ -5,16 +5,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import TicketForm from './TicketForm';
+import { toast } from 'sonner';
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'test-user' } }) }));
 
 // In-memory ersättare för IndexedDB: samma kontrakt som src/lib/ticketDraft.ts, men utan webbläsaren.
-const store = vi.hoisted(() => ({ records: new Map<string, { value: unknown; savedAt?: number }>() }));
+const store = vi.hoisted(() => ({ records: new Map<string, { value: unknown; baseVersion?: string | null }>() }));
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() } }));
 const spies = vi.hoisted(() => ({ write: vi.fn(), remove: vi.fn() }));
 vi.mock('@/lib/ticketDraft', async importOriginal => ({
   ...await importOriginal<typeof import('@/lib/ticketDraft')>(),
-  readTicketDraft: async (key: string) => store.records.get(key)?.value ?? null,
   readTicketDraftRecord: async (key: string) => store.records.get(key) ?? null,
-  writeTicketDraft: async (key: string, value: unknown) => { spies.write(key); store.records.set(key, { value, savedAt: Date.now() }); },
+  writeTicketDraft: async (key: string, value: unknown, baseVersion?: string | null) => { spies.write(key); store.records.set(key, { value, baseVersion: baseVersion ?? null }); },
   deleteTicketDraft: async (key: string) => { spies.remove(key); store.records.delete(key); },
 }));
 
@@ -40,8 +41,8 @@ vi.mock('@/components/CategoryCombobox', () => ({ CategoryCombobox: () => null }
 vi.mock('@/components/TemplateCombobox', () => ({ TemplateCombobox: () => null }));
 vi.mock('@/components/ui/rich-text-editor', () => ({ RichTextEditor: () => null }));
 
-const SERVER_TIME = Date.parse('2026-09-08T10:00:00Z');
-const HOUR = 60 * 60 * 1000;
+const BASE = '2026-09-08T10:00:00Z';
+const OTHER_BASE = '2026-09-09T08:30:00Z';
 const EDIT_KEY = 'user:test-user:ticket:t1';
 const NEW_KEY = 'user:test-user:ticket:new';
 const draftOf = (title: string) => ({
@@ -58,9 +59,9 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-const renderAt = (url: string, entries: string[] = [url]) => render(
+const renderAt = (url: string, entries: Array<string | { pathname: string; state: unknown }> = [url]) => render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <MemoryRouter initialEntries={entries} initialIndex={entries.indexOf(url)}>
+    <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
       <Routes>
         <Route path="/tickets" element={<p>Ärendelista</p>} />
         <Route path="/tickets/new" element={<TicketForm />} />
@@ -71,55 +72,98 @@ const renderAt = (url: string, entries: string[] = [url]) => render(
 );
 const title = () => screen.findByLabelText(/^Titel/) as Promise<HTMLInputElement>;
 const NOTICE = 'Ett sparat utkast har återställts.';
+const OLD_NOTICE = 'Det finns ett sparat utkast från innan ärendet ändrades.';
+const settle = () => new Promise(resolve => setTimeout(resolve, 80));
 
-describe('TicketForm utkast: återställning mot serverns version', () => {
-  it('återställer ett utkast som är nyare än ärendets updated_at och visar en synlig notis', async () => {
-    store.records.set(EDIT_KEY, { value: draftOf('Utkasttitel'), savedAt: SERVER_TIME + HOUR });
+describe('TicketForm utkast vid redigering: serverversionen avgör, ingenting raderas tyst', () => {
+  it('samma serverversion: återställer utkastet och visar notis med "Släng utkastet"', async () => {
+    store.records.set(EDIT_KEY, { value: draftOf('Utkasttitel'), baseVersion: BASE });
     renderAt('/tickets/t1/edit');
     expect((await title()).value).toBe('Utkasttitel');
     expect(screen.getByRole('status')).toHaveTextContent(NOTICE);
     expect(screen.getByRole('button', { name: 'Släng utkastet' })).toBeInTheDocument();
+    expect(screen.queryByText(OLD_NOTICE)).toBeNull();
   });
 
-  it('kastar ett utkast som är äldre än ärendets updated_at och visar serverns värden', async () => {
-    store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), savedAt: SERVER_TIME - HOUR });
+  it.each([
+    ['annan serverversion', { baseVersion: OTHER_BASE }],
+    ['saknad serverversion', {}],
+  ])('%s: visar serverns värden, raderar och skriver ingenting och ber användaren välja', async (_name, meta) => {
+    store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), ...meta });
     renderAt('/tickets/t1/edit');
     expect((await title()).value).toBe('Skrivaren');
+    expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE);
     expect(screen.queryByText(NOTICE)).toBeNull();
-    await waitFor(() => expect(store.records.has(EDIT_KEY)).toBe(false));
+    expect(screen.getByRole('button', { name: 'Återställ utkastet' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Släng utkastet' })).toBeInTheDocument();
+    await settle();
+    expect(spies.remove).not.toHaveBeenCalled();
+    expect(spies.write).not.toHaveBeenCalled();
+    expect((store.records.get(EDIT_KEY)!.value as ReturnType<typeof draftOf>).formData.title).toBe('Gammalt utkast');
+    expect(screen.queryByText('Osparade ändringar')).toBeNull();
   });
 
-  it('ett utkast utan sparad tidpunkt räknas som föråldrat vid redigering', async () => {
-    store.records.set(EDIT_KEY, { value: draftOf('Utkast utan tid') });
+  it('"Återställ utkastet" tillämpar utkastet, visar den vanliga notisen, flyttar fokus till titeln och meddelar', async () => {
+    store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), baseVersion: OTHER_BASE });
     renderAt('/tickets/t1/edit');
-    expect((await title()).value).toBe('Skrivaren');
-    expect(screen.queryByText(NOTICE)).toBeNull();
-    await waitFor(() => expect(store.records.has(EDIT_KEY)).toBe(false));
+    await title();
+    fireEvent.click(screen.getByRole('button', { name: 'Återställ utkastet' }));
+    await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Gammalt utkast'));
+    expect(screen.getByRole('status')).toHaveTextContent(NOTICE);
+    expect(screen.queryByText(OLD_NOTICE)).toBeNull();
+    expect(screen.getByLabelText(/^Titel/)).toHaveFocus();
+    expect(toast.success).toHaveBeenCalledWith('Utkastet återställdes');
   });
 
-  it('"Släng utkastet" rensar utkastet och fyller formuläret från servern (redigering)', async () => {
-    store.records.set(EDIT_KEY, { value: draftOf('Utkasttitel'), savedAt: SERVER_TIME + HOUR });
+  it('"Släng utkastet" på ett väntande utkast raderar det och lämnar serverns värden', async () => {
+    store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), baseVersion: OTHER_BASE });
+    renderAt('/tickets/t1/edit');
+    await title();
+    fireEvent.click(screen.getByRole('button', { name: 'Släng utkastet' }));
+    await waitFor(() => expect(store.records.has(EDIT_KEY)).toBe(false));
+    expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Skrivaren');
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+    expect(screen.getByLabelText(/^Titel/)).toHaveFocus();
+    expect(toast.success).toHaveBeenCalledWith('Utkastet slängdes');
+    await settle();
+    expect(store.records.has(EDIT_KEY)).toBe(false);
+  });
+
+  it('börjar användaren skriva utan att välja ersätts det gamla utkastet, med serverversionen som bas', async () => {
+    store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), baseVersion: OTHER_BASE });
+    renderAt('/tickets/t1/edit');
+    fireEvent.change(await title(), { target: { value: 'Nytt arbete' } });
+    await waitFor(() => expect((store.records.get(EDIT_KEY)!.value as ReturnType<typeof draftOf>).formData.title).toBe('Nytt arbete'));
+    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
+    await waitFor(() => expect(screen.queryByText(OLD_NOTICE)).toBeNull());
+  });
+
+  it('"Släng utkastet" på ett återställt utkast rensar det, fyller formuläret från servern och flyttar fokus', async () => {
+    store.records.set(EDIT_KEY, { value: draftOf('Utkasttitel'), baseVersion: BASE });
     renderAt('/tickets/t1/edit');
     expect((await title()).value).toBe('Utkasttitel');
     fireEvent.click(screen.getByRole('button', { name: 'Släng utkastet' }));
     await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Skrivaren'));
     expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(screen.getByLabelText(/^Titel/)).toHaveFocus();
+    expect(toast.success).toHaveBeenCalledWith('Utkastet slängdes');
     expect(store.records.has(EDIT_KEY)).toBe(false);
     expect(screen.queryByText('Osparade ändringar')).toBeNull();
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await settle();
     expect(store.records.has(EDIT_KEY)).toBe(false);
   });
 
-  it('"Släng utkastet" tömmer formuläret på ett nytt ärende', async () => {
-    store.records.set(NEW_KEY, { value: draftOf('Halvskrivet'), savedAt: Date.now() });
-    renderAt('/tickets/new');
-    expect((await title()).value).toBe('Halvskrivet');
-    fireEvent.click(screen.getByRole('button', { name: 'Släng utkastet' }));
-    await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe(''));
-    expect(screen.queryByText(NOTICE)).toBeNull();
-    expect(store.records.has(NEW_KEY)).toBe(false);
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(store.records.has(NEW_KEY)).toBe(false);
+  it('utkast som skrivs vid redigering får ärendets updated_at som bas', async () => {
+    renderAt('/tickets/t1/edit');
+    fireEvent.change(await title(), { target: { value: 'Ändrad rubrik' } });
+    await waitFor(() => expect(store.records.has(EDIT_KEY)).toBe(true));
+    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
+  });
+
+  it('statusytan finns alltid i DOM:en (tom när inget utkast berörs) så att notiser läses upp', async () => {
+    renderAt('/tickets/t1/edit');
+    await title();
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
   });
 
   it('bekräftad "Lämna sidan" rensar utkastet; "Behåll innehållet" behåller det', async () => {
@@ -136,6 +180,38 @@ describe('TicketForm utkast: återställning mot serverns version', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Lämna sidan' }));
     expect(await screen.findByText('Ärendelista')).toBeInTheDocument();
     expect(store.records.has(EDIT_KEY)).toBe(false);
+  });
+});
+
+describe('TicketForm utkast på nytt ärende och klon', () => {
+  it('nytt ärende: återställer alltid, och "Släng utkastet" tömmer formuläret, flyttar fokus och meddelar', async () => {
+    store.records.set(NEW_KEY, { value: draftOf('Halvskrivet') });
+    renderAt('/tickets/new');
+    expect((await title()).value).toBe('Halvskrivet');
+    expect(screen.getByRole('status')).toHaveTextContent(NOTICE);
+    fireEvent.click(screen.getByRole('button', { name: 'Släng utkastet' }));
+    await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe(''));
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(screen.getByLabelText(/^Titel/)).toHaveFocus();
+    expect(toast.success).toHaveBeenCalledWith('Utkastet slängdes');
+    expect(store.records.has(NEW_KEY)).toBe(false);
+    await settle();
+    expect(store.records.has(NEW_KEY)).toBe(false);
+  });
+
+  it('klon: visar ingen utkastnotis, behåller de klonade värdena och rör inte det befintliga utkastet', async () => {
+    const draft = draftOf('Halvskrivet');
+    store.records.set(NEW_KEY, { value: draft });
+    renderAt('/tickets/new', [{ pathname: '/tickets/new', state: { cloneData: { title: 'Klonad rubrik', description: '<p>Klon</p>', priority: 'high', category: 'none' } } }]);
+    await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Klonad rubrik'));
+    await settle();
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(screen.queryByText(OLD_NOTICE)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Släng utkastet' })).toBeNull();
+    expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Klonad rubrik');
+    expect(store.records.get(NEW_KEY)!.value).toBe(draft);
+    expect(spies.write).not.toHaveBeenCalled();
+    expect(spies.remove).not.toHaveBeenCalled();
   });
 });
 

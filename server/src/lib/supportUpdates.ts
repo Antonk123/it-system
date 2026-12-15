@@ -14,7 +14,8 @@ export function supportUpdates(identity: SupportIdentity, ticketId?: string) {
     WHERE o.issuer=? AND o.subject=?${filter}`).all(...args) as
     {id: string; status: string; read_revision: string | null; status_change: string | null}[];
   // Use the same public/undeleted boundary as the requester detail route.
-  // Own replies and internal notes never change this revision.
+  // Own replies and internal notes never change this revision. The status row written when the
+  // requester's own reply reopens a ticket does; the reply route acknowledges it (see selfService.ts).
   const comments = db.prepare(`SELECT c.ticket_id, c.id, c.content FROM ticket_comments c
     JOIN tickets t ON t.id=c.ticket_id JOIN support_ticket_owners o ON o.ticket_id=t.id
     LEFT JOIN support_ticket_replies r ON r.comment_id=c.id
