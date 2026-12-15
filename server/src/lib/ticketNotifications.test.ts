@@ -174,6 +174,15 @@ describe('notifyAgentOfCustomerReply', () => {
     }));
     expect(sendAgentReplyNotificationEmail).not.toHaveBeenCalled();
   });
+  it('does NOT broadcast an internal (untrusted-sender) reply on an unassigned ticket', async () => {
+    stubFetch();
+    const ticketId = makeTicketWithRequester(); // assigned_to is null
+
+    await notifyAgentOfCustomerReply(ticketId, 'text from a failed SPF sender', 'email', { internal: true });
+
+    expect(pushMock).not.toHaveBeenCalled();
+    expect(captured.some((c) => c.event === 'comment.created')).toBe(false);
+  });
 });
 
 describe('notifyStaffOfNewTicket', () => {

@@ -89,6 +89,87 @@ describe("requester portal boundary", () => {
     expect(dispatchWebhook).toHaveBeenCalledExactlyOnceWith('ticket.status_changed', { id: ticketId, title: 'Reopen me', old_status: 'resolved', status: 'open' });
   });
 
+  // Each extra ticket creation uses its own client IP so the shared public-write budget
+  // (5/min per IP) of the neighbouring tests is not consumed.
+  const createTicketFor = async (sub: string, ip: string, key: string) => {
+    const c = await client(sub);
+    const created = await c.agent.post('/api/self-service/tickets')
+      .set('X-Forwarded-For', ip).set('X-Navet-Support', c.t).set('X-CSRF-Token', c.csrf)
+      .set('Idempotency-Key', key).send({ title: `Ticket ${sub}`, description: 'First issue' });
+    expect(created.status).toBe(201);
+    return { c, ticketId: created.body.ticketId as string };
+  };
+
+  it('stores the reopen history row with the timestamp used for the reply and the ticket update', async () => {
+    const { c, ticketId } = await createTicketFor('reopen-time', '192.0.2.78', 'reopen-time-create-1');
+    db.prepare('UPDATE tickets SET status=?, resolved_at=? WHERE id=?').run('resolved', '2026-01-01T00:00:00.000Z', ticketId);
+    // The tickets.updated_at trigger rewrites that column on a status change, so pin the clock instead.
+    const frozen = new Date();
+    vi.useFakeTimers({ toFake: ['Date'], now: frozen });
+    try {
+      const r = await c.agent.post(`/api/self-service/tickets/${ticketId}/replies`)
+        .set('X-Navet-Support', c.t).set('X-CSRF-Token', c.csrf)
+        .set('Idempotency-Key', 'reopen-time-reply-1').send({ content: 'Again' });
+      expect(r.status).toBe(201);
+    } finally { vi.useRealTimers(); }
+    expect(db.prepare("SELECT changed_at FROM ticket_history WHERE ticket_id=? AND field_name='status'").pluck().get(ticketId))
+      .toBe(frozen.toISOString());
+    expect(db.prepare('SELECT created_at FROM ticket_comments WHERE ticket_id=?').pluck().get(ticketId)).toBe(frozen.toISOString());
+  });
+
+  it('rolls back the portal reply when the reopen history row cannot be written', async () => {
+    const { c, ticketId } = await createTicketFor('reopen-atomic', '192.0.2.79', 'reopen-atomic-create-1');
+    db.prepare('UPDATE tickets SET status=? WHERE id=?').run('resolved', ticketId);
+    db.exec("CREATE TRIGGER reject_status_history BEFORE INSERT ON ticket_history WHEN NEW.field_name='status' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END");
+    vi.mocked(dispatchWebhook).mockClear();
+    vi.mocked(notifyAgentOfCustomerReply).mockClear();
+    try {
+      const r = await c.agent.post(`/api/self-service/tickets/${ticketId}/replies`)
+        .set('X-Navet-Support', c.t).set('X-CSRF-Token', c.csrf)
+        .set('Idempotency-Key', 'reopen-atomic-reply-1').send({ content: 'Lost?' });
+      expect(r.status).toBe(500);
+    } finally {
+      db.exec('DROP TRIGGER reject_status_history');
+    }
+    expect(db.prepare('SELECT COUNT(*) FROM ticket_comments WHERE ticket_id=?').pluck().get(ticketId)).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) FROM support_ticket_replies WHERE ticket_id=?').pluck().get(ticketId)).toBe(0);
+    expect(db.prepare('SELECT status FROM tickets WHERE id=?').pluck().get(ticketId)).toBe('resolved');
+    expect(dispatchWebhook).not.toHaveBeenCalled();
+    expect(notifyAgentOfCustomerReply).not.toHaveBeenCalled();
+  });
+
+  it('does not turn the requester\'s own reopening reply into an unread update, but staff status changes still count', async () => {
+    const { c, ticketId } = await createTicketFor('reopen-unread', '192.0.2.80', 'reopen-unread-create-1');
+    const count = async () => (await c.agent.get('/api/self-service/updates').set('X-Navet-Support', c.t)).body.count;
+    const read = async () => {
+      const detail = await c.agent.get(`/api/self-service/tickets/${ticketId}`).set('X-Navet-Support', c.t);
+      return c.agent.post(`/api/self-service/tickets/${ticketId}/read`).set('X-Navet-Support', c.t)
+        .set('X-CSRF-Token', c.csrf).send({ revision: detail.body.revision });
+    };
+    const staffStatus = (from: string, to: string) => {
+      db.prepare('UPDATE tickets SET status=? WHERE id=?').run(to, ticketId);
+      db.prepare('INSERT INTO ticket_history(id,ticket_id,user_id,field_name,old_value,new_value,changed_at) VALUES (?,?,?,?,?,?,?)')
+        .run(`staff-${to}-${Math.random()}`, ticketId, getSystemUserId(), 'status', from, to, new Date().toISOString());
+    };
+    const reply = (key: string) => c.agent.post(`/api/self-service/tickets/${ticketId}/replies`)
+      .set('X-Navet-Support', c.t).set('X-CSRF-Token', c.csrf).set('Idempotency-Key', key).send({ content: 'Reply' });
+
+    staffStatus('open', 'resolved');
+    expect(await count()).toBe(1); // A staff status change is an update...
+    expect((await read()).status).toBe(204);
+    expect(await count()).toBe(0);
+    expect((await reply('reopen-unread-reply-1')).status).toBe(201); // ...the requester's reopening reply is not.
+    expect(db.prepare('SELECT status FROM tickets WHERE id=?').pluck().get(ticketId)).toBe('open');
+    expect(await count()).toBe(0);
+    staffStatus('open', 'resolved');
+    expect(await count()).toBe(1);
+    // An already unread ticket stays unread after the requester's reopening reply.
+    expect((await reply('reopen-unread-reply-2')).status).toBe(201);
+    expect(await count()).toBe(1);
+    expect((await read()).status).toBe(204);
+    expect(await count()).toBe(0);
+  });
+
   it("rejects missing, wrong-audience and expired identity", async () => {
     for (const t of [
       "",

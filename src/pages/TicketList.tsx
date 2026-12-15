@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, lazy, Suspense } from 'react';
+import { useState, useCallback, useEffect, useRef, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Link } from 'react-router';
 import { Plus, Download, Upload, LayoutGrid, Columns, Building2, Loader2, Inbox, Ellipsis, Check } from 'lucide-react';
@@ -47,6 +47,13 @@ const TicketList = () => {
   const [compactView, setCompactView] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
+  // Importdialogen öppnas från "Mer"-menyn, som stängs; ge fokus tillbaka till "Mer" när dialogen stängs.
+  const importWasOpen = useRef(false);
+  useEffect(() => {
+    if (importWasOpen.current && !importDialogOpen) requestAnimationFrame(() => moreButtonRef.current?.focus());
+    importWasOpen.current = importDialogOpen;
+  }, [importDialogOpen]);
   const [viewMode, setViewMode] = useState<'table' | 'kanban'>(() => {
     const saved = safeStorage.getItem('ticket_view_mode');
     return (saved as 'table' | 'kanban') || 'table';
@@ -78,6 +85,18 @@ const TicketList = () => {
 
   const { users } = useUsers();
   const { companies } = useCompanies();
+
+  // Ett sidbyte bygger om listan (och sidnumreringen) medan nästa sida hämtas, så knappen som hade
+  // fokus försvinner. Flytta fokus till rubriken när sidan är laddad i stället för att tappa det till body.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const focusHeadingWhenLoaded = useRef(false);
+  useEffect(() => {
+    if (!focusHeadingWhenLoaded.current || isLoading) return;
+    focusHeadingWhenLoaded.current = false;
+    headingRef.current?.focus({ preventScroll: true });
+  });
+  const onPageChange = useCallback((newPage: number) => { focusHeadingWhenLoaded.current = true; handlePageChange(newPage); }, [handlePageChange]);
+  const onPageSizeChange = useCallback((newSize: number) => { focusHeadingWhenLoaded.current = true; handlePageSizeChange(newSize); }, [handlePageSizeChange]);
 
   const handleStatusChange = useCallback(async (ticketId: string, status: TicketStatus) => {
     try {
@@ -133,7 +152,7 @@ const TicketList = () => {
         <TicketViewNavigation />
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <h1 className="module-h1 text-foreground">Ärenden</h1>
+            <h1 ref={headingRef} tabIndex={-1} className="module-h1 text-foreground outline-hidden">Ärenden</h1>
             {pagination && pagination.total > 0 && (
               <p className="text-muted-foreground mt-1">
                 Visar {((pagination.page - 1) * pagination.limit) + 1}-
@@ -144,10 +163,10 @@ const TicketList = () => {
           <div className="flex flex-wrap items-center gap-2">
             <Popover open={moreOpen} onOpenChange={setMoreOpen}>
               <PopoverTrigger asChild>
-                <Button variant="outline" className="min-h-11"><Ellipsis aria-hidden="true" />Mer</Button>
+                <Button ref={moreButtonRef} variant="outline" className="min-h-11"><Ellipsis aria-hidden="true" />Mer</Button>
               </PopoverTrigger>
               {/* collisionPadding håller menyn inom skärmen även när "Mer" ligger längst till vänster (375 px). */}
-              <PopoverContent align="end" collisionPadding={16} className="flex w-64 max-w-[calc(100vw-2rem)] flex-col gap-2 p-3">
+              <PopoverContent aria-label="Fler åtgärder" align="end" collisionPadding={16} className="flex w-64 max-w-[calc(100vw-2rem)] flex-col gap-2 p-3">
                 {/* Kanban has no mobile-optimized layout yet — the card list below
                     is the only view on narrow screens, so the toggle that switches
                     between two desktop-only views has nothing to do there. */}
@@ -334,8 +353,8 @@ const TicketList = () => {
                     currentPage={pagination.page}
                     totalPages={pagination.totalPages}
                     pageSize={pageSize}
-                    onPageChange={handlePageChange}
-                    onPageSizeChange={handlePageSizeChange}
+                    onPageChange={onPageChange}
+                    onPageSizeChange={onPageSizeChange}
                   />
                 )}
               </div>
@@ -369,8 +388,8 @@ const TicketList = () => {
                         currentPage={pagination.page}
                         totalPages={pagination.totalPages}
                         pageSize={pageSize}
-                        onPageChange={handlePageChange}
-                        onPageSizeChange={handlePageSizeChange}
+                        onPageChange={onPageChange}
+                        onPageSizeChange={onPageSizeChange}
                       />
                     )}
                   </>
@@ -392,8 +411,8 @@ const TicketList = () => {
                       currentPage={pagination.page}
                       totalPages={pagination.totalPages}
                       pageSize={pageSize}
-                      onPageChange={handlePageChange}
-                      onPageSizeChange={handlePageSizeChange}
+                      onPageChange={onPageChange}
+                      onPageSizeChange={onPageSizeChange}
                     />
                   )}
                   </>

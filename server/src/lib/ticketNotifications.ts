@@ -96,7 +96,7 @@ export async function notifyAgentOfCustomerReply(
     }).catch((err) => logger.error('comment.created webhook failed', { error: String(err) }));
   }
 
-  // Assigned replies stay targeted; unassigned replies use the same staff push
+  // Assigned replies stay targeted; unassigned public replies use the same staff push
   // audience as newly created tickets so they do not disappear from the queue.
   if (ticket.assigned_to) {
     await sendPushToAllSubscriptions(
@@ -115,7 +115,8 @@ export async function notifyAgentOfCustomerReply(
         snippet: snip,
       }).catch((err) => logger.error('agent notify email failed', { error: String(err) }));
     }
-  } else {
+  } else if (!options.internal) {
+    // Never for internal notes: an untrusted sender's text must not reach every staff device.
     await sendPushToAllSubscriptions(
       { type: 'comment.created', ticketId: ticket.id, title: `Nytt svar: ${ticket.title}`, body: snip },
     ).catch((err) => logger.error('reply push failed', { error: String(err) }));

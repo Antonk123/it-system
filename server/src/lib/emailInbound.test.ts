@@ -630,6 +630,8 @@ describe('processEmail — threading attaches reply to existing ticket', () => {
     expect(memDb.prepare("SELECT field_name, old_value, new_value, user_id, changed_at FROM ticket_history WHERE ticket_id=? AND field_name='status'").get('t-reopen'))
       .toMatchObject({ field_name: 'status', old_value: status, new_value: 'open', user_id: null, changed_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) });
     expect(dispatchWebhook).toHaveBeenCalledWith('ticket.status_changed', { id: 't-reopen', title: 'Original', old_status: status, status: 'open' });
+    expect((memDb.prepare("SELECT changed_at FROM ticket_history WHERE ticket_id=? AND field_name='status'").get('t-reopen') as { changed_at: string }).changed_at)
+      .toBe(memDb.prepare('SELECT updated_at FROM tickets WHERE id=?').pluck().get('t-reopen'));
   });
 
   it('keeps an untrusted reply internal without reopening a closed ticket', async () => {
