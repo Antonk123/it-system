@@ -1,6 +1,10 @@
 import { useRef, useState } from 'react';
 import { Upload, X, FileText, Image, File, Loader2 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
 import { TicketAttachment } from '@/hooks/useTicketAttachments';
 import { cn } from '@/lib/utils';
 import { SecureImage, SecureDownloadLink } from '@/components/SecureAttachment';
@@ -182,17 +186,39 @@ export const FileUpload = ({
                     {formatFileSize(attachment.fileSize)}
                   </p>
                 </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-11 w-11 md:h-8 md:w-8 text-destructive"
-                  onClick={() => onRemoveAttachment(attachment)}
-                  disabled={disabled}
-                  aria-label="Ta bort bilaga"
-                >
-                  <X className="w-4 h-4" />
-                </Button>
+                {/* Sparade bilagor raderas direkt på servern — kräv därför en bekräftelse. */}
+                <AlertDialog>
+                  <AlertDialogTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-11 w-11 md:h-8 md:w-8 text-destructive"
+                      disabled={disabled}
+                      aria-label="Ta bort bilaga"
+                    >
+                      <X className="w-4 h-4" />
+                    </Button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>Ta bort bilagan?</AlertDialogTitle>
+                      <AlertDialogDescription>
+                        {attachment.fileName} tas bort direkt och kan inte ångras.
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel type="button">Avbryt</AlertDialogCancel>
+                      <AlertDialogAction
+                        type="button"
+                        className={buttonVariants({ variant: 'destructive' })}
+                        onClick={() => onRemoveAttachment(attachment)}
+                      >
+                        Ta bort
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
               </div>
             );
           })}

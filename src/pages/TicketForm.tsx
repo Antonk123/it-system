@@ -49,7 +49,7 @@ import {
 } from '@/components/ui/select';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import { TicketPriority, TicketStatus, Template } from '@/types/ticket';
+import { Ticket, TicketPriority, TicketStatus, Template } from '@/types/ticket';
 import { toast } from 'sonner';
 import { ticketInsertSchema, ticketUpdateSchema } from '@/lib/validations';
 import { registerUnsavedWork } from '@/registerSW';
@@ -59,6 +59,33 @@ const NEW_TICKET_DRAFT_KEY = 'it-ticket:new-ticket-draft';
 
 /** Shown (banner + inline) when a support ticket has no description, image or file. */
 export const MISSING_CONTENT_MESSAGE = 'Skriv en kort beskrivning eller bifoga en bild.';
+
+const EMPTY_FORM_DATA = {
+  title: '',
+  description: '',
+  priority: 'medium' as TicketPriority,
+  status: 'open' as TicketStatus,
+  category: 'none' as string,
+  requesterId: '',
+  notes: '',
+  solution: '',
+  assigned_to: '' as string,
+  company_id: '' as string,
+};
+
+/** Formulärvärden för ett sparat ärende. Populering och "osparade ändringar" jämför mot samma värden. */
+const formValuesFromTicket = (ticket: Ticket): typeof EMPTY_FORM_DATA => ({
+  title: ticket.title,
+  description: migrateContent(ticket.description),
+  priority: ticket.priority,
+  status: ticket.status,
+  category: ticket.category || 'none',
+  requesterId: ticket.requesterId,
+  notes: ticket.notes ? migrateContent(ticket.notes) : '',
+  solution: ticket.solution ? migrateContent(ticket.solution) : '',
+  assigned_to: ticket.assignedTo || '',
+  company_id: ticket.companyId || '',
+});
 
 const LookupError = ({ message, onRetry }: { message: string; onRetry: () => void }) => (
   <p role="alert" className="text-sm text-destructive">
@@ -144,18 +171,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     [isEditing, ticketDetailRow]
   );
 
-  const [formData, setFormData] = useState({
-    title: '',
-    description: '',
-    priority: 'medium' as TicketPriority,
-    status: 'open' as TicketStatus,
-    category: 'none' as string,
-    requesterId: '',
-    notes: '',
-    solution: '',
-    assigned_to: '' as string,
-    company_id: '' as string,
-  });
+  const [formData, setFormData] = useState(EMPTY_FORM_DATA);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [pendingChecklistItems, setPendingChecklistItems] = useState<{ id: string; label: string; completed: boolean }[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -174,6 +190,8 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   const [customFieldValues, setCustomFieldValues] = useState<CustomFieldInput[]>([]);
   const [editInitialFieldValues, setEditInitialFieldValues] = useState<CustomFieldInput[]>([]);
   const [isLoadingTemplate, setIsLoadingTemplate] = useState(false);
+  // Bumpas när ett återställt utkast slängs så att ärendets egen mall och mallvärden laddas om.
+  const [templateReloadKey, setTemplateReloadKey] = useState(0);
 
   // Progressive disclosure state (create form)
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -212,10 +230,16 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     if (location.state?.cloneData) return;
     restoredDraft.current = true;
     populatedTicketIdRef.current = id || null;
+    setPopulatedId(id || null);
     setFormData(saved.formData); setSelectedTemplate(saved.selectedTemplate); setCustomFieldValues(saved.customFieldValues);
     setEditInitialFieldValues(saved.customFieldValues); imageState.setImages(saved.images); setSubmissionKey(saved.submissionKey);
     setFailedUploads(saved.failedUploads || null);
     setPendingFiles(saved.pendingFiles); setPendingChecklistItems(saved.pendingChecklistItems);
+  }, {
+    // Redigering: ett utkast äldre än ärendets updated_at har en kollega redan gjort inaktuellt.
+    // Beslutet väntar tills ärendet är laddat.
+    hold: isEditing && !existingTicket,
+    staleBefore: isEditing && existingTicket ? existingTicket.updatedAt.getTime() : null,
   });
   useEffect(() => {
     if (imageBusy || !draft.ready) return;
@@ -232,21 +256,14 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   // bakgrunds-refetch av detalj-queryn köra setFormData igen och skriva över
   // användarens osparade ändringar.
   const populatedTicketIdRef = useRef<string | null>(null);
+  // Samma sak som ref:en men som state: dirty-kontrollen får inte jämföra det tomma
+  // formuläret med ärendet under renderingen mellan "ärendet laddat" och "formuläret ifyllt".
+  const [populatedId, setPopulatedId] = useState<string | null>(null);
   useEffect(() => {
     if (existingTicket && populatedTicketIdRef.current !== (id ?? null)) {
       populatedTicketIdRef.current = id ?? null;
-      setFormData({
-        title: existingTicket.title,
-        description: migrateContent(existingTicket.description),
-        priority: existingTicket.priority,
-        status: existingTicket.status,
-        category: existingTicket.category || 'none',
-        requesterId: existingTicket.requesterId,
-        notes: existingTicket.notes ? migrateContent(existingTicket.notes) : '',
-        solution: existingTicket.solution ? migrateContent(existingTicket.solution) : '',
-        assigned_to: existingTicket.assignedTo || '',
-        company_id: existingTicket.companyId || '',
-      });
+      setPopulatedId(id ?? null);
+      setFormData(formValuesFromTicket(existingTicket));
       // Show fields that already have content (Pitfall 2: existing content must always be visible)
       setShowSolution(!!existingTicket.solution);
       setShowNotes(!!(existingTicket.notes));
@@ -317,7 +334,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
       isCancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isEditing, loadedTicketId, loadedTemplateId]);
+  }, [isEditing, loadedTicketId, loadedTemplateId, templateReloadKey]);
 
   // Clone pre-fill: populate form from cloneData passed via location.state
   useEffect(() => {
@@ -392,6 +409,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   // Track unsaved changes
   useEffect(() => {
     if (existingTicket) {
+      if (populatedId !== (id ?? null)) return;
       // Build a comparable snapshot of saved customFieldValues from the ticket
       // so a change in any dynamic field flips the dirty flag too.
       const savedFieldSnapshot = JSON.stringify(
@@ -405,17 +423,18 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
           .sort((a, b) => a.n.localeCompare(b.n))
       );
 
+      const saved = formValuesFromTicket(existingTicket);
       const hasChanges =
-        formData.title !== existingTicket.title ||
-        formData.description !== existingTicket.description ||
-        formData.priority !== existingTicket.priority ||
-        formData.status !== existingTicket.status ||
-        formData.category !== (existingTicket.category || 'none') ||
-        formData.requesterId !== existingTicket.requesterId ||
-        formData.notes !== (existingTicket.notes || '') ||
-        formData.solution !== (existingTicket.solution || '') ||
-        formData.assigned_to !== (existingTicket.assignedTo || '') ||
-        formData.company_id !== (existingTicket.companyId || '') ||
+        formData.title !== saved.title ||
+        formData.description !== saved.description ||
+        formData.priority !== saved.priority ||
+        formData.status !== saved.status ||
+        formData.category !== saved.category ||
+        formData.requesterId !== saved.requesterId ||
+        formData.notes !== saved.notes ||
+        formData.solution !== saved.solution ||
+        formData.assigned_to !== saved.assigned_to ||
+        formData.company_id !== saved.company_id ||
         (customFieldValues.length > 0 && savedFieldSnapshot !== currentFieldSnapshot) ||
         pendingFiles.length > 0 ||
         pendingChecklistItems.length > 0;
@@ -426,7 +445,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
       const hasData = formData.title || formData.description.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim() || /<img\b/i.test(formData.description) || formData.requesterId || pendingFiles.length || pendingChecklistItems.length || customFieldValues.some(v => v.fieldValue) || formData.notes || formData.solution || imageState.images.length;
       setHasUnsavedChanges(!!hasData);
     }
-  }, [formData, existingTicket, isEditing, pendingFiles, pendingChecklistItems, customFieldValues, editInitialFieldValues, imageState.images.length]);
+  }, [formData, existingTicket, isEditing, pendingFiles, pendingChecklistItems, customFieldValues, editInitialFieldValues, imageState.images.length, populatedId, id]);
 
   // Prevent navigation with unsaved changes
   useEffect(() => {
@@ -609,7 +628,8 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
 
     try {
       if (isEditing && id) {
-        await updateTicket(id, { ...submitFormData, submission: { images: imageState.referenced({ formData, customFieldValues }) }, assigned_to: formData.assigned_to || undefined, company_id: formData.company_id || undefined }, customFieldValues.length > 0 ? customFieldValues : undefined);
+        // null (inte undefined) rensar fältet på servern; undefined försvinner ur JSON och lämnar gamla värdet.
+        await updateTicket(id, { ...submitFormData, submission: { images: imageState.referenced({ formData, customFieldValues }) }, assigned_to: formData.assigned_to || null, company_id: formData.company_id || null }, customFieldValues.length > 0 ? customFieldValues : undefined);
 
         const { failedFiles, checklistFailed } = await saveExtras(id, pendingFiles, pendingChecklistItems.map(i => i.label));
 
@@ -704,6 +724,29 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     else navigate(`/tickets/${ticketId}`);
   }, [failedUploads, isRetrying, navigate, clearDraft, supportMode]);
 
+  const handleDiscardDraft = async () => {
+    const discarding = draft.discard();
+    restoredDraft.current = false;
+    setErrors({});
+    setPendingFiles([]);
+    setPendingChecklistItems([]);
+    setFailedUploads(null);
+    imageState.setImages([]);
+    setSubmissionKey(crypto.randomUUID());
+    setSelectedTemplate(null);
+    setCustomFieldValues([]);
+    setEditInitialFieldValues([]);
+    if (isEditing && existingTicket) {
+      setFormData(formValuesFromTicket(existingTicket));
+      setShowSolution(!!existingTicket.solution);
+      setShowNotes(!!existingTicket.notes);
+      setTemplateReloadKey(key => key + 1);
+    } else {
+      setFormData(EMPTY_FORM_DATA);
+    }
+    await discarding;
+  };
+
   const handleNavigateBack = async () => {
     const goBack = () => {
       if (location.state?.from) {
@@ -715,6 +758,8 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
 
     if (hasUnsavedChanges && !isSaving) {
       if (await confirm('Du har osparade ändringar. Vill du lämna sidan?', 'Lämna sidan')) {
+        // Ett kvarlämnat utkast skulle annars återställas tyst nästa gång formuläret öppnas.
+        await clearDraft();
         goBack();
       }
     } else {
@@ -888,6 +933,14 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
           <form onSubmit={handleSubmit} noValidate={supportMode}>
             <fieldset disabled={isSubmitting} className="min-w-0 space-y-4">
             {supportError && <div ref={supportErrorRef} role="alert" tabIndex={-1} className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">{supportError}</div>}
+            {draft.restored && (
+              <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-4 py-3 text-sm">
+                <span>Ett sparat utkast har återställts.</span>
+                <Button type="button" variant="outline" size="sm" className="min-h-11 md:min-h-8" onClick={() => void handleDiscardDraft()}>
+                  Släng utkastet
+                </Button>
+              </div>
+            )}
             {draft.restoreError && <p role="alert" className="text-sm text-destructive">Det sparade utkastet kunde inte återställas. Du kan fylla i ett nytt ärende.</p>}
             {draft.storageError && <p role="alert" className="text-sm text-destructive">Utkastet kan inte sparas på den här enheten. Håll sidan öppen tills ärendet sparats.</p>}
 

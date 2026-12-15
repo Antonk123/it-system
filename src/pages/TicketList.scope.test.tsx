@@ -28,7 +28,9 @@ function setup(url: string) {
 }
 function query() { return mocks.useTickets.mock.calls.at(-1)![0]; }
 async function exported(name: string) {
-  fireEvent.click(screen.getByRole('button', { name }));
+  // Exportera ligger i "Mer"-menyn på ärendelistan (arkivsidan har egen knapp).
+  if (!screen.queryByRole('button', { name })) fireEvent.click(screen.getByRole('button', { name: 'Mer' }));
+  fireEvent.click(await screen.findByRole('button', { name }));
   await waitFor(() => expect(mocks.exportTickets).toHaveBeenCalled());
   return new URLSearchParams(mocks.exportTickets.mock.calls[0][0] as string);
 }

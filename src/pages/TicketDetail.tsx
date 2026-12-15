@@ -614,19 +614,22 @@ const TicketDetail = () => {
               <div className="flex flex-wrap items-center gap-4">
                 {currentUser && ticket.assignedTo !== currentUser.id && <Button variant="outline" disabled={isUpdating} onClick={async () => { try { await updateTicket(ticket.id, { assignedTo: currentUser.id }); toast.success('Ärendet är tilldelat dig'); } catch { /* Mutation reports error. */ } }}>Tilldela mig</Button>}
                 {currentUser && ticket.assignedTo === currentUser.id && <span className="text-sm text-muted-foreground">Tilldelat mig</span>}
-                <span className="text-sm font-medium">Status:</span>
-                <Select disabled={isUpdating} value={ticket.status} onValueChange={handleStatusChange}>
-                  <SelectTrigger aria-label="Status" className="w-[160px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="open">Öppen</SelectItem>
-                    <SelectItem value="in-progress">Pågående</SelectItem>
-                    <SelectItem value="waiting">Väntar</SelectItem>
-                    <SelectItem value="resolved">Löst</SelectItem>
-                    <SelectItem value="closed">Stäng ärende</SelectItem>
-                  </SelectContent>
-                </Select>
+                {/* På mobil äger det fasta fältet längst ned statusvalet; här visas det bara från md. */}
+                <div className="hidden md:contents">
+                  <span className="text-sm font-medium">Status:</span>
+                  <Select disabled={isUpdating} value={ticket.status} onValueChange={handleStatusChange}>
+                    <SelectTrigger aria-label="Status" className="w-[160px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="open">Öppen</SelectItem>
+                      <SelectItem value="in-progress">Pågående</SelectItem>
+                      <SelectItem value="waiting">Väntar</SelectItem>
+                      <SelectItem value="resolved">Löst</SelectItem>
+                      <SelectItem value="closed">Stäng ärende</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
             </div>
 
@@ -860,10 +863,6 @@ const TicketDetail = () => {
               <KBLinksSection ticketId={ticket.id} ticketTitle={ticket.title} />
             </div>
 
-            {/* Tid — Time Tracking */}
-            <div className="pt-4 border-t">
-            </div>
-
             {/* Linked Tickets */}
             <div className="pt-4 border-t">
               <TicketLinks
@@ -878,7 +877,7 @@ const TicketDetail = () => {
           </CardContent>
         </Card>
         {/* Spacer so the last content clears the fixed mobile quick-action bar */}
-        <div aria-hidden className="h-16 md:hidden" />
+        <div aria-hidden className="h-24 md:hidden" />
       </div>
       {/* Template name dialog */}
       <Dialog open={templateDialogOpen} onOpenChange={setTemplateDialogOpen}>
@@ -938,10 +937,12 @@ const TicketDetail = () => {
         </DialogContent>
       </Dialog>
 
-      {/* Mobile quick actions — fixed bar above bottom tab bar */}
-      <div className="fixed bottom-[calc(3.5rem+env(safe-area-inset-bottom,0px))] inset-x-0 md:hidden bg-card border-t p-2 flex gap-2 z-40">
-        <Select value={ticket.status} onValueChange={(s) => handleStatusChange(s as TicketStatus)}>
-          <SelectTrigger aria-label="Ändra status" className="flex-1 h-10">
+      {/* Mobile quick actions — fixed bar above bottom tab bar.
+          Den runda "Nytt"-knappen i BottomTabBar sticker upp ca 18 px över tabbfältet; pb-[1.625rem]
+          reserverar den ytan (knapp + 8 px luft) så att inget i fältet hamnar under den. */}
+      <div className="fixed bottom-[calc(3.5rem+env(safe-area-inset-bottom,0px))] inset-x-0 md:hidden bg-card border-t p-2 pb-[1.625rem] flex gap-2 z-40">
+        <Select disabled={isUpdating} value={ticket.status} onValueChange={(s) => handleStatusChange(s as TicketStatus)}>
+          <SelectTrigger aria-label="Ändra status" className="flex-1 h-11">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -952,15 +953,16 @@ const TicketDetail = () => {
             ))}
           </SelectContent>
         </Select>
-        <label className="shrink-0">
-          <Button size="sm" variant="outline" className="h-10 pointer-events-none" asChild>
+        <label className="shrink-0 cursor-pointer rounded-lg focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background">
+          <Button size="sm" variant="outline" className="h-11 min-w-11 pointer-events-none" asChild>
             <span><Camera className="h-4 w-4 mr-1" /> Foto</span>
           </Button>
           <input
             type="file"
             accept="image/*"
             capture="environment"
-            className="hidden"
+            className="sr-only"
+            aria-label="Ta foto"
             onChange={handlePhotoUpload}
           />
         </label>
