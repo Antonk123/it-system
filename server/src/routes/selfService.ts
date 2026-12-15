@@ -23,6 +23,8 @@ import {
 import { notifyAgentOfCustomerReply } from "../lib/ticketNotifications.js";
 import { logger } from "../lib/logger.js";
 import { supportUpdates } from "../lib/supportUpdates.js";
+import { reopenTicketOnReply } from "../lib/reopenTicketOnReply.js";
+import { dispatchWebhook } from "../lib/webhookDispatcher.js";
 const router = Router();
 router.use(supportIdentity, createRateLimiter(60000, 120));
 const text = (html: string) =>
@@ -197,7 +199,7 @@ router.post(
         });
     const id = randomUUID(),
       now = new Date().toISOString();
-    db.transaction(() => {
+    const reopened = db.transaction(() => {
       db.prepare(
         "INSERT INTO ticket_comments (id,ticket_id,user_id,content,is_internal,created_at,updated_at) VALUES (?,?,?,?,0,?,?)",
       ).run(id, req.params.id, getSystemUserId(), content, now, now);
@@ -213,7 +215,13 @@ router.post(
         now,
         req.params.id,
       );
+      return ticket.status === 'resolved' ? reopenTicketOnReply(req.params.id, now) : null;
     })();
+    if (reopened) {
+      void dispatchWebhook('ticket.status_changed', {
+        id: req.params.id, title: reopened.title, old_status: reopened.oldStatus, status: 'open',
+      }).catch((error) => logger.error('Webhook dispatch error (ticket.status_changed):', { error: String(error) }));
+    }
     // Only newly committed replies notify staff. Both retry paths return above.
     void notifyAgentOfCustomerReply(req.params.id, content, "navet").catch(
       (error) => logger.error("Navet reply notification failed", { error: String(error) }),

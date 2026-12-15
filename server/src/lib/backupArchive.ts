@@ -5,6 +5,7 @@ import unzipper from 'unzipper';
 import { chmodSync, createWriteStream, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { resolveUploadPath } from './uploadPath.js';
+import { logger } from './logger.js';
 
 const RICH_TEXT_COLUMNS = [
   ['kb_articles', 'content'],
@@ -20,12 +21,36 @@ function hasColumn(db: DatabaseType, table: string, column: string): boolean {
     .some(info => info.name === column);
 }
 
-function requiredUploadEntries(db: DatabaseType, uploadDir: string): Set<string> {
+/** Relative paths (forward slashes) of every upload file present right now. */
+function listUploadFiles(uploadDir: string): Set<string> {
+  const files = new Set<string>();
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile() || (entry.isSymbolicLink() && existsSync(path) && statSync(path).isFile())) {
+        files.add(relative(uploadDir, path).replaceAll('\\', '/'));
+      }
+    }
+  };
+  if (existsSync(uploadDir)) walk(uploadDir);
+  return files;
+}
+
+/**
+ * `existedBeforeSnapshot` is listed immediately BEFORE the database snapshot is taken.
+ * A reference is stale (skipped + warned) only if its file was already absent then; a file
+ * that existed before the snapshot and is gone from the archive must still fail the backup.
+ */
+function requiredUploadEntries(db: DatabaseType, uploadDir: string, existedBeforeSnapshot: Set<string>): Set<string> {
   const entries = new Set<string>();
+  const missing = new Set<string>();
   const add = (filename: string) => {
     const path = resolveUploadPath(uploadDir, filename);
     if (!path) throw new Error('Backupen innehåller en ogiltig filreferens');
-    entries.add(`data/uploads/${relative(uploadDir, path).replaceAll('\\', '/')}`);
+    const entry = relative(uploadDir, path).replaceAll('\\', '/');
+    if (existedBeforeSnapshot.has(entry)) entries.add(`data/uploads/${entry}`);
+    else missing.add(entry);
   };
   if (hasColumn(db, 'ticket_attachments', 'file_path')) {
     for (const file of db.prepare('SELECT file_path FROM ticket_attachments').all() as { file_path: string }[]) {
@@ -47,6 +72,9 @@ function requiredUploadEntries(db: DatabaseType, uploadDir: string): Set<string>
       add(relative(uploadDir, logoPath));
     }
   }
+  if (missing.size > 0) logger.warn('Backup skipped missing referenced uploads', {
+    count: missing.size, examples: [...missing].slice(0, 5),
+  });
   return entries;
 }
 
@@ -67,6 +95,8 @@ export async function buildBackupArchive(
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
+  // Must be captured before the snapshot: see requiredUploadEntries.
+  const existedBeforeSnapshot = listUploadFiles(uploadDir);
   await database.backup(snapshotPath);
   chmodSync(snapshotPath, 0o600);
   signal?.throwIfAborted();
@@ -76,7 +106,7 @@ export async function buildBackupArchive(
   try {
     const check = snapshot.pragma('integrity_check') as { integrity_check: string }[];
     if (check.length !== 1 || check[0].integrity_check !== 'ok') throw new Error('Backupens databaskopia klarar inte integrity_check');
-    required = requiredUploadEntries(snapshot, uploadDir);
+    required = requiredUploadEntries(snapshot, uploadDir, existedBeforeSnapshot);
   } finally {
     snapshot.close();
   }

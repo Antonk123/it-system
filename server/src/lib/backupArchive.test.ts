@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import unzipper from 'unzipper';
 import { buildBackupArchive } from './backupArchive.js';
+import { logger } from './logger.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -87,13 +88,30 @@ describe('verified DB and upload backup archives', () => {
     ['ticket_comments', 'content'], ['ticket_field_values', 'field_value'],
     ['ticket_templates', 'description_template'], ['ticket_templates', 'notes_template'], ['ticket_templates', 'solution_template'],
     ['template_fields', 'default_value'],
-  ])('rejects a missing persistent KB image referenced by %s.%s', async (table, column) => {
+  ])('skips a missing KB image referenced by %s.%s and warns once', async (table, column) => {
     const f = fixture();
     try {
+      const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const html = '<img src="/api/kb/images/kb-missing.png">';
       if (table === 'tickets') f.db.prepare(`INSERT INTO tickets(id,${column}) VALUES (?,?)`).run('ticket', html);
       else f.db.prepare(`INSERT INTO ${table}(${column}) VALUES (?)`).run(html);
-      await expect(buildBackupArchive(f.db, f.snapshot, f.zip, f.uploads)).rejects.toThrow(/ofullständig/);
+      await expect(buildBackupArchive(f.db, f.snapshot, f.zip, f.uploads)).resolves.toBeUndefined();
+      expect(warning).toHaveBeenCalledOnce();
+      expect(warning.mock.calls[0][1]).toMatchObject({ count: 1, examples: ['kb-missing.png'] });
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(html);
+    } finally { f.db.close(); }
+  });
+
+  it('skips missing attachment rows, counts distinct names and caps warning examples at five', async () => {
+    const f = fixture();
+    try {
+      const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      for (let i = 0; i < 7; i++) f.db.prepare('INSERT INTO ticket_attachments VALUES (?,?,?)').run(`f${i}`, 'ticket', `gone-${i}.txt`);
+      f.db.prepare('INSERT INTO ticket_attachments VALUES (?,?,?)').run('again', 'ticket', 'gone-0.txt');
+      await buildBackupArchive(f.db, f.snapshot, f.zip, f.uploads);
+      expect(warning).toHaveBeenCalledOnce();
+      expect(warning.mock.calls[0][1]).toMatchObject({ count: 7 });
+      expect((warning.mock.calls[0][1] as { examples: string[] }).examples).toHaveLength(5);
     } finally { f.db.close(); }
   });
 

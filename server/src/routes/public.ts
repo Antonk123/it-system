@@ -9,6 +9,8 @@ import { hasVisibleContent } from '../lib/ticketContent.js';
 import { publicWriteRateLimiter, createRateLimiter } from '../middleware/rateLimit.js';
 import { getBrandingInfo, getStoredLogoPath } from '../lib/branding.js';
 import { logger } from '../lib/logger.js';
+import { dispatchWebhook } from '../lib/webhookDispatcher.js';
+import { notifyStaffOfNewTicket } from '../lib/ticketNotifications.js';
 
 const router = Router();
 
@@ -333,6 +335,9 @@ export function submitPublicTicket(req: Request, res: Response) {
         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)
       `).run(ticketId, title, finalDescription, ticketPriority, categoryId, contact.id, templateId, contact.company_id || null, now, now);
 
+      db.prepare('INSERT INTO ticket_history (id, ticket_id, user_id, field_name, old_value, new_value, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(randomUUID(), ticketId, null, 'created', null, res.locals.supportIdentity ? 'navet' : 'public', now);
+
       // FTS5 synkas automatiskt via triggers (migration 050)
 
       // Store custom field values if provided (already sanitized above)
@@ -359,6 +364,11 @@ export function submitPublicTicket(req: Request, res: Response) {
     });
 
     const { ticketId, categoryId, contact } = createTicket();
+
+    dispatchWebhook('ticket.created', { id: ticketId, title, status: 'open', priority: ticketPriority })
+      .catch((error) => logger.error('Webhook dispatch error (ticket.created):', { error: String(error) }));
+    notifyStaffOfNewTicket(ticketId, title, finalDescription)
+      .catch((error) => logger.error('new-ticket push error (ticket.created):', { error: String(error) }));
 
     sendTicketCreatedEmail({
       id: ticketId,
