@@ -51,8 +51,7 @@ export async function notifyCustomerOfPublicReply(ticketId: string, content: str
  * from both creation paths; no-ops when push is disabled and never rejects.
  *
  * Recipient/privacy decision (2026-07-22): broadcast to ALL subscriptions with
- * the ticket title in the headline. This deliberately differs from
- * notifyAgentOfCustomerReply (assignee-only) — a brand-new ticket is typically
+ * the ticket title in the headline. A brand-new ticket is typically
  * unassigned, and the install owner wants every incoming ticket surfaced.
  * Only authenticated staff devices can hold a subscription (POST
  * /api/push/subscribe requires auth), so the title is not exposed beyond staff.
@@ -72,7 +71,8 @@ export async function notifyStaffOfNewTicket(
 
 /**
  * A customer replied (inbound email or the Navet requester portal) → notify the
- * assigned technician by push + email. Public replies also emit comment.created;
+ * assigned technician by push + email, or all staff by push when unassigned.
+ * Public replies also emit comment.created;
  * an internal/unverified email must not export its text to external consumers.
  * Called after the comment transaction commits.
  */
@@ -96,8 +96,8 @@ export async function notifyAgentOfCustomerReply(
     }).catch((err) => logger.error('comment.created webhook failed', { error: String(err) }));
   }
 
-  // Only notify the assigned technician — never broadcast the ticket title (which
-  // may contain customer data) to every staff member's devices.
+  // Assigned replies stay targeted; unassigned replies use the same staff push
+  // audience as newly created tickets so they do not disappear from the queue.
   if (ticket.assigned_to) {
     await sendPushToAllSubscriptions(
       { type: 'comment.created', ticketId: ticket.id, title: `Nytt svar: ${ticket.title}`, body: snip },
@@ -115,5 +115,9 @@ export async function notifyAgentOfCustomerReply(
         snippet: snip,
       }).catch((err) => logger.error('agent notify email failed', { error: String(err) }));
     }
+  } else {
+    await sendPushToAllSubscriptions(
+      { type: 'comment.created', ticketId: ticket.id, title: `Nytt svar: ${ticket.title}`, body: snip },
+    ).catch((err) => logger.error('reply push failed', { error: String(err) }));
   }
 }

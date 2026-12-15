@@ -13,6 +13,7 @@ import { logAudit } from './auditLog.js';
 import { mintShareToken } from './shares.js';
 import { getSystemUserId } from './systemUser.js';
 import { sanitizePlainText, sanitizeRichText } from './htmlSanitizer.js';
+import { reopenTicketOnReply } from './reopenTicketOnReply.js';
 import { ALLOWED_MIME_TYPES, ALLOWED_EXTENSIONS, MAX_FILE_SIZE, hasMagicByteMatch } from '../routes/attachments.js';
 
 interface EmailConfig {
@@ -481,7 +482,16 @@ async function processEmail(source: Buffer, config: EmailConfig): Promise<'proce
     }
 
     resolveOrCreateContact(fromAddress, fromName, autoCreateContact);
-    addCommentToTicket(existingTicket.id, replyBody, fromAddress, fromName, { internal: !trusted, messageId });
+    const reopened = db.transaction(() => {
+      addCommentToTicket(existingTicket.id, replyBody, fromAddress, fromName, { internal: !trusted, messageId });
+      return trusted ? reopenTicketOnReply(existingTicket.id) : null;
+    })();
+
+    if (reopened) {
+      dispatchWebhook('ticket.status_changed', {
+        id: existingTicket.id, title: reopened.title, old_status: reopened.oldStatus, status: 'open',
+      }).catch((err) => logger.error('Webhook dispatch error (ticket.status_changed):', { error: String(err) }));
+    }
 
     if (parsed.attachments && parsed.attachments.length > 0) {
       await saveAttachments(parsed.attachments, existingTicket.id, !trusted);

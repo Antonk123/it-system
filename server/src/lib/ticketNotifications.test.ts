@@ -161,7 +161,7 @@ describe('notifyAgentOfCustomerReply', () => {
     expect(pushMock.mock.calls[0][1]).toBe(userId);
   });
 
-  it.each(['email', 'navet'] as const)('does NOT broadcast push when the ticket is unassigned (%s)', async (source) => {
+  it.each(['email', 'navet'] as const)('broadcasts a customer reply to staff when the ticket is unassigned (%s)', async (source) => {
     stubFetch();
     const ticketId = makeTicketWithRequester(); // assigned_to is null
 
@@ -169,8 +169,9 @@ describe('notifyAgentOfCustomerReply', () => {
 
     // Webhook still closes the loop...
     expect(captured.some((c) => c.event === 'comment.created')).toBe(true);
-    // ...but we do not push the ticket title to every staff device.
-    expect(pushMock).not.toHaveBeenCalled();
+    expect(pushMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: 'comment.created', ticketId, title: 'Nytt svar: Nätverket nere', body: 'fortfarande trasigt',
+    }));
     expect(sendAgentReplyNotificationEmail).not.toHaveBeenCalled();
   });
 });

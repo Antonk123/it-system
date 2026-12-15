@@ -663,7 +663,7 @@ Historiska ärenden kopplas inte genom e-postmatchning. Listan börjar med ären
 skapade genom den verifierade portalen. Befintliga personalvyer ändrar inte
 åtkomstregler; portalsvar visar avsändarens namn via separat proveniens.
 
-Användarsvar från Navet utlöser efter sparning befintliga handläggarnotiser (mejl/push till tilldelad handläggare) och `comment.created` med `source: navet`. Otilldelade ärenden ger endast webhook. Återförsök av samma sparade svar utlöser ingen ytterligare notis. Leverans är best effort enligt befintligt notisflöde; notisfel gör inte ett sparat svar misslyckat.
+Användarsvar från Navet utlöser efter sparning befintliga handläggarnotiser (mejl/push till tilldelad handläggare) och `comment.created` med `source: navet`. För otilldelade ärenden skickas push till all personal. Ett nytt svar på ett löst ärende öppnar samma ärende och skickar `ticket.status_changed`; stängda ärenden tar inte emot portalsvar. Återförsök av samma sparade svar utlöser ingen ytterligare notis. Leverans är best effort enligt befintligt notisflöde; notisfel gör inte ett sparat svar misslyckat.
 
 ### Olästa uppdateringar i Navets användarportal
 

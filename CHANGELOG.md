@@ -10,6 +10,15 @@ IT-Ticket levereras rullande från `main` (en instans per deployment). Sektionen
 
 ## [Orutinerat]
 
+### Ärenden och backup (2026-12-16)
+- Backup hoppar över filreferenser som redan saknas på disk och varnar med antal och högst fem filnamn. Filer som försvinner efter kontrollen gör fortfarande backupen ofullständig.
+- Betrodda e-postsvar öppnar lösta och stängda ärenden igen. Svar via Navets portal öppnar lösta ärenden; stängda ärenden är fortsatt spärrade där. Statusbytet historikförs och skickas som webhook.
+- Svar på otilldelade ärenden skickar push till personalen. Ärenden från publika formuläret och Navets portal historikförs och skickar skapandewebhook och personalnotis.
+- Redigeringsformuläret kan ta bort handläggare och företag. Utkast som är äldre än ärendets senaste ändring kastas, och ett återställt utkast visas med knappen "Släng utkastet".
+- En sparad bilaga tas bort först efter bekräftelse.
+- Kanban har sidnumrering och behåller flik, filter och sökning när man går tillbaka från ett ärende.
+- På mobil öppnas "Mer"-menyn inom skärmen, och statusvalet i ärendevyn skyms inte längre av "Nytt"-knappen.
+
 ### Säkerhet och verifiering (2026-11-17)
 - Kontoradering bevarar kommentarernas text och tidigare redigeringstid. Ändrad författarattribution ger inte längre en ny redigeringsmarkering.
 - Företagsvyer uppdaterar kontaktlistor och ärendestatistik direkt efter kontakt- och ärendeändringar, även kontaktimport.

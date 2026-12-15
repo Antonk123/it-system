@@ -81,6 +81,7 @@ import { __test__, startEmailPolling, stopEmailPolling, getEmailInboundStatus } 
 import { logger } from './logger.js';
 import { sendTicketReceivedConfirmation } from './email.js';
 import { notifyAgentOfCustomerReply } from './ticketNotifications.js';
+import { dispatchWebhook } from './webhookDispatcher.js';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -131,6 +132,8 @@ function createSchema(db: InstanceType<typeof Database>) {
       requester_id TEXT,
       company_id TEXT,
       email_message_id TEXT,
+      resolved_at TEXT,
+      closed_at TEXT,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
@@ -613,6 +616,45 @@ describe('processEmail — ~60s near-duplicate window', () => {
 });
 
 describe('processEmail — threading attaches reply to existing ticket', () => {
+  it.each(['resolved', 'closed'])('reopens a trusted %s ticket with status history and webhook', async status => {
+    insertUser(memDb);
+    insertContact(memDb, { id: 'c1', email: 'alice@example.com' });
+    insertTicket(memDb, { id: 't-reopen', title: 'Original', requester_id: 'c1', email_message_id: '<root@x>', status });
+    memDb.prepare('UPDATE tickets SET resolved_at=?, closed_at=? WHERE id=?').run('2026-01-01T00:00:00.000Z', status === 'closed' ? '2026-01-02T00:00:00.000Z' : null, 't-reopen');
+    nextParsed = makeEmail({ subject: 'Re: Original', messageId: '<reply@x>', inReplyTo: '<root@x>' });
+
+    await processEmail(Buffer.from('raw'), config);
+
+    expect(memDb.prepare('SELECT status, resolved_at, closed_at FROM tickets WHERE id=?').get('t-reopen'))
+      .toEqual({ status: 'open', resolved_at: null, closed_at: null });
+    expect(memDb.prepare("SELECT field_name, old_value, new_value, user_id, changed_at FROM ticket_history WHERE ticket_id=? AND field_name='status'").get('t-reopen'))
+      .toMatchObject({ field_name: 'status', old_value: status, new_value: 'open', user_id: null, changed_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) });
+    expect(dispatchWebhook).toHaveBeenCalledWith('ticket.status_changed', { id: 't-reopen', title: 'Original', old_status: status, status: 'open' });
+  });
+
+  it('keeps an untrusted reply internal without reopening a closed ticket', async () => {
+    insertUser(memDb);
+    insertContact(memDb, { id: 'c1', email: 'alice@example.com' });
+    insertTicket(memDb, { id: 't-closed', title: 'Original', requester_id: 'c1', email_message_id: '<root@x>', status: 'closed' });
+    nextParsed = makeEmail({ from: { value: [{ address: 'mallory@example.com' }] }, subject: 'Re: Original', messageId: '<reply@x>', inReplyTo: '<root@x>' });
+    await processEmail(Buffer.from('raw'), config);
+    expect(memDb.prepare('SELECT status FROM tickets WHERE id=?').pluck().get('t-closed')).toBe('closed');
+    expect(memDb.prepare('SELECT is_internal FROM ticket_comments WHERE ticket_id=?').pluck().get('t-closed')).toBe(1);
+    expect(memDb.prepare("SELECT COUNT(*) FROM ticket_history WHERE field_name='status'").pluck().get()).toBe(0);
+    expect(dispatchWebhook).not.toHaveBeenCalledWith('ticket.status_changed', expect.anything());
+  });
+
+  it('rolls back the comment if reopening history cannot be written', async () => {
+    insertUser(memDb);
+    insertContact(memDb, { id: 'c1', email: 'alice@example.com' });
+    insertTicket(memDb, { id: 't-atomic', title: 'Original', requester_id: 'c1', email_message_id: '<root@x>', status: 'resolved' });
+    memDb.exec("CREATE TRIGGER reject_status_history BEFORE INSERT ON ticket_history WHEN NEW.field_name='status' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END");
+    nextParsed = makeEmail({ subject: 'Re: Original', messageId: '<reply@x>', inReplyTo: '<root@x>' });
+    await expect(processEmail(Buffer.from('raw'), config)).rejects.toThrow('history unavailable');
+    expect(countComments()).toBe(0);
+    expect(memDb.prepare('SELECT status FROM tickets WHERE id=?').pluck().get('t-atomic')).toBe('resolved');
+  });
+
   it('appends a comment via In-Reply-To message-id match instead of creating a ticket', async () => {
     insertUser(memDb);
     insertContact(memDb, { id: 'c1', email: 'alice@example.com' });

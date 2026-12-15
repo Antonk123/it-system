@@ -19,7 +19,9 @@ vi.mock("../lib/ticketNotifications.js", () => ({
   notifyAgentOfCustomerReply: vi.fn().mockResolvedValue(undefined),
   notifyStaffOfNewTicket: vi.fn().mockResolvedValue(undefined),
 }));
-import { notifyAgentOfCustomerReply } from "../lib/ticketNotifications.js";
+vi.mock("../lib/webhookDispatcher.js", () => ({ dispatchWebhook: vi.fn().mockResolvedValue(undefined) }));
+import { notifyAgentOfCustomerReply, notifyStaffOfNewTicket } from "../lib/ticketNotifications.js";
+import { dispatchWebhook } from "../lib/webhookDispatcher.js";
 import request from "supertest";
 import { createApp } from "../app.js";
 import { initializeDatabase, db, closeDatabase } from "../db/connection.js";
@@ -58,6 +60,35 @@ afterAll(() => {
     rmSync(path + suffix, { recursive: true, force: true });
 });
 describe("requester portal boundary", () => {
+  it('reopens a resolved ticket on a new portal reply and records the status change once', async () => {
+    const c = await client('reopen-user');
+    // Own client IP: the shared public-write budget (5/min per IP) must not be consumed
+    // by this extra ticket creation, or later tests in the file hit 429.
+    const created = await c.agent.post('/api/self-service/tickets')
+      .set('X-Forwarded-For', '192.0.2.77')
+      .set('X-Navet-Support', c.t).set('X-CSRF-Token', c.csrf)
+      .set('Idempotency-Key', 'resolved-create-0001')
+      .send({ title: 'Reopen me', description: 'First issue' });
+    expect(created.status).toBe(201);
+    const ticketId = created.body.ticketId;
+    db.prepare('UPDATE tickets SET status=?, resolved_at=? WHERE id=?').run('resolved', '2026-01-01T00:00:00.000Z', ticketId);
+    vi.mocked(dispatchWebhook).mockClear();
+    const reply = () => c.agent.post(`/api/self-service/tickets/${ticketId}/replies`)
+      .set('X-Navet-Support', c.t).set('X-CSRF-Token', c.csrf)
+      .set('Idempotency-Key', 'resolved-reply-0001').send({ content: 'Still broken' });
+    const first = await reply();
+    expect(first.status).toBe(201);
+    // A retry with the same key is replayed by ticketImageSubmission (also 201) and must not reopen/record again.
+    const retry = await reply();
+    expect(retry.status).toBe(201);
+    expect(retry.body.id).toBe(first.body.id);
+    expect(db.prepare('SELECT status, resolved_at, closed_at FROM tickets WHERE id=?').get(ticketId))
+      .toEqual({ status: 'open', resolved_at: null, closed_at: null });
+    expect(db.prepare("SELECT field_name, old_value, new_value, changed_at FROM ticket_history WHERE ticket_id=? AND field_name='status'").all(ticketId))
+      .toEqual([expect.objectContaining({ field_name: 'status', old_value: 'resolved', new_value: 'open', changed_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) })]);
+    expect(dispatchWebhook).toHaveBeenCalledExactlyOnceWith('ticket.status_changed', { id: ticketId, title: 'Reopen me', old_status: 'resolved', status: 'open' });
+  });
+
   it("rejects missing, wrong-audience and expired identity", async () => {
     for (const t of [
       "",
@@ -75,6 +106,8 @@ describe("requester portal boundary", () => {
       ).toBe(401);
   });
   it("creates ownership from verified identity, not submitted name/email", async () => {
+    vi.mocked(dispatchWebhook).mockClear();
+    vi.mocked(notifyStaffOfNewTicket).mockClear();
     const c = await client();
     const r = await c.agent
       .post("/api/self-service/tickets")
@@ -90,6 +123,12 @@ describe("requester portal boundary", () => {
     expect(r.status).toBe(201);
     id = r.body.ticketId;
     expect(id).toBeTruthy();
+    expect(db.prepare('SELECT field_name, new_value FROM ticket_history WHERE ticket_id=?').get(id))
+      .toEqual({ field_name: 'created', new_value: 'navet' });
+    expect(dispatchWebhook).toHaveBeenCalledExactlyOnceWith('ticket.created', {
+      id, title: 'Printer', status: 'open', priority: 'medium',
+    });
+    expect(notifyStaffOfNewTicket).toHaveBeenCalledExactlyOnceWith(id, 'Printer', 'Does not print');
     expect(
       db
         .prepare("SELECT subject FROM support_ticket_owners WHERE ticket_id=?")

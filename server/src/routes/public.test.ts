@@ -34,7 +34,16 @@ const { DB_PATH } = vi.hoisted(() => {
   return { DB_PATH: dbPath };
 });
 
+vi.mock('../lib/webhookDispatcher.js', () => ({ dispatchWebhook: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../lib/ticketNotifications.js', () => ({
+  notifyStaffOfNewTicket: vi.fn().mockResolvedValue(undefined),
+  notifyAgentOfCustomerReply: vi.fn().mockResolvedValue(undefined),
+}));
+
 import request from 'supertest';
+import { dispatchWebhook } from '../lib/webhookDispatcher.js';
+import { notifyStaffOfNewTicket } from '../lib/ticketNotifications.js';
+import { submitPublicTicket } from './public.js';
 import { initializeDatabase, db, closeDatabase } from '../db/connection.js';
 import { createApp } from '../app.js';
 
@@ -60,6 +69,17 @@ function validTicketBody(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function submitDirect(body: Record<string, unknown>, supportIdentity?: { name: string; email: string; issuer: string; subject: string }) {
+  const result: { status: number; body: { ticketId?: string } } = { status: 200, body: {} };
+  const response = {
+    locals: { ticketSubmission: { files: [] }, supportIdentity },
+    status(code: number) { result.status = code; return this; },
+    json(payload: { ticketId?: string }) { result.body = payload; return this; },
+  } as unknown as Parameters<typeof submitPublicTicket>[1];
+  submitPublicTicket({ body } as unknown as Parameters<typeof submitPublicTicket>[0], response);
+  return result;
+}
+
 beforeAll(() => {
   initializeDatabase();
   app = createApp();
@@ -83,6 +103,48 @@ afterEach(() => {
 // 1. POST /api/public/tickets — happy path + validation
 // ───────────────────────────────────────────────────────────────────────────
 describe('POST /api/public/tickets', () => {
+  it('direct handler records creation, then dispatches one created webhook and staff notification', () => {
+    vi.mocked(dispatchWebhook).mockClear();
+    vi.mocked(notifyStaffOfNewTicket).mockClear();
+    const body = validTicketBody();
+    const res = submitDirect(body);
+    expect(res.status).toBe(201);
+    expect(db.prepare('SELECT field_name, old_value, new_value, user_id, changed_at FROM ticket_history WHERE ticket_id=?').get(res.body.ticketId))
+      .toMatchObject({ field_name: 'created', old_value: null, new_value: 'public', user_id: null, changed_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) });
+    expect(dispatchWebhook).toHaveBeenCalledExactlyOnceWith('ticket.created', {
+      id: res.body.ticketId, title: body.title, status: 'open', priority: 'medium',
+    });
+    expect(notifyStaffOfNewTicket).toHaveBeenCalledExactlyOnceWith(res.body.ticketId, body.title, body.description);
+  });
+
+  it('direct handler rolls back ticket creation when history insertion fails', () => {
+    const body = validTicketBody();
+    const original = db.prepare.bind(db);
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('INSERT INTO ticket_history')) return { run: () => { throw new Error('history unavailable'); } };
+      return original(sql);
+    }) as typeof db.prepare);
+    let response;
+    try { response = submitDirect(body); }
+    finally { spy.mockRestore(); }
+    expect(response.status).toBe(500);
+    expect(db.prepare('SELECT id FROM tickets WHERE title=?').get(body.title)).toBeUndefined();
+    expect(db.prepare('SELECT id FROM contacts WHERE email=?').get(body.email)).toBeUndefined();
+  });
+
+  it('direct handler records portal creation through the same submission path', () => {
+    vi.mocked(dispatchWebhook).mockClear();
+    vi.mocked(notifyStaffOfNewTicket).mockClear();
+    const body = validTicketBody({ name: 'Ignored', email: 'ignored@example.test' });
+    const res = submitDirect(body, { name: 'Portal User', email: `portal-${randomUUID()}@example.test`, issuer: 'test-issuer', subject: randomUUID() });
+    expect(res.status).toBe(201);
+    expect(db.prepare('SELECT new_value FROM ticket_history WHERE ticket_id=?').pluck().get(res.body.ticketId)).toBe('navet');
+    expect(dispatchWebhook).toHaveBeenCalledExactlyOnceWith('ticket.created', {
+      id: res.body.ticketId, title: body.title, status: 'open', priority: 'medium',
+    });
+    expect(notifyStaffOfNewTicket).toHaveBeenCalledExactlyOnceWith(res.body.ticketId, body.title, body.description);
+  });
+
   it('creates a ticket and a new contact when the email is unseen → 201', async () => {
     const body = validTicketBody();
     const res = await request(app)
