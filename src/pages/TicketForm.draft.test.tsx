@@ -1,21 +1,30 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import TicketForm from './TicketForm';
 import { toast } from 'sonner';
+import { migrateContent } from '@/lib/contentMigration';
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'test-user' } }) }));
 
 // In-memory ersättare för IndexedDB: samma kontrakt som src/lib/ticketDraft.ts, men utan webbläsaren.
-const store = vi.hoisted(() => ({ records: new Map<string, { value: unknown; baseVersion?: string | null }>() }));
+// readDelay: hur länge läsningen dröjer (ms), så att läsning och hämtning kan landa i valfri ordning.
+const store = vi.hoisted(() => ({ records: new Map<string, { value: unknown; baseVersion?: string | null }>(), readDelay: null as number | null }));
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() } }));
-const spies = vi.hoisted(() => ({ write: vi.fn(), remove: vi.fn() }));
+const spies = vi.hoisted(() => ({ write: vi.fn(), remove: vi.fn(), writes: [] as Array<{ key: string; title: string; base: string | null }> }));
 vi.mock('@/lib/ticketDraft', async importOriginal => ({
   ...await importOriginal<typeof import('@/lib/ticketDraft')>(),
-  readTicketDraftRecord: async (key: string) => store.records.get(key) ?? null,
-  writeTicketDraft: async (key: string, value: unknown, baseVersion?: string | null) => { spies.write(key); store.records.set(key, { value, baseVersion: baseVersion ?? null }); },
+  readTicketDraftRecord: async (key: string) => {
+    if (store.readDelay !== null) await new Promise(resolve => setTimeout(resolve, store.readDelay!));
+    return store.records.get(key) ?? null;
+  },
+  writeTicketDraft: async (key: string, value: unknown, baseVersion?: string | null) => {
+    spies.write(key);
+    spies.writes.push({ key, title: (value as { formData: { title: string } }).formData.title, base: baseVersion ?? null });
+    store.records.set(key, { value, baseVersion: baseVersion ?? null });
+  },
   deleteTicketDraft: async (key: string) => { spies.remove(key); store.records.delete(key); },
 }));
 
@@ -23,19 +32,21 @@ const mocks = vi.hoisted(() => ({
   noop: vi.fn(),
   addTicket: vi.fn(),
   updateTicket: vi.fn(),
+  getTemplate: vi.fn(),
+  uploadAttachment: vi.fn(),
   empty: [] as never[],
   getTicket: vi.fn(),
   ticket: { id: 't1', title: 'Skrivaren', description: 'Enkel text', notes: 'Egen anteckning', solution: 'Byt toner', status: 'open', priority: 'medium',
     requester_id: 'c1', template_id: null, created_at: '2026-09-08T10:00:00Z', updated_at: '2026-09-08T10:00:00Z' },
 }));
-vi.mock('@/lib/api', () => ({ api: { getTicket: mocks.getTicket, getTemplate: mocks.noop } }));
+vi.mock('@/lib/api', () => ({ api: { getTicket: mocks.getTicket, getTemplate: mocks.getTemplate } }));
 vi.mock('@/hooks/useTicketMutations', () => ({ useTicketMutations: () => ({ addTicket: mocks.addTicket, updateTicket: mocks.updateTicket }) }));
 vi.mock('@/hooks/useUsers', () => ({ useUsers: () => ({ users: mocks.empty }) }));
 vi.mock('@/hooks/useSystemUsers', () => ({ useSystemUsers: () => ({ users: mocks.empty }) }));
 vi.mock('@/hooks/useCompanies', () => ({ useCompanies: () => ({ companies: mocks.empty }) }));
 vi.mock('@/hooks/useCategories', () => ({ useCategories: () => ({ categories: mocks.empty, addCategory: mocks.noop }) }));
 vi.mock('@/hooks/useTemplates', () => ({ useTemplates: () => ({ templates: mocks.empty }) }));
-vi.mock('@/hooks/useTicketAttachments', () => ({ useTicketAttachments: () => ({ attachments: mocks.empty }) }));
+vi.mock('@/hooks/useTicketAttachments', () => ({ useTicketAttachments: () => ({ attachments: mocks.empty, uploadAttachment: mocks.uploadAttachment }) }));
 vi.mock('@/hooks/useTicketChecklists', () => ({ useTicketChecklists: () => ({ items: mocks.empty }) }));
 vi.mock('@/hooks/useChecklistTemplates', () => ({ useChecklistTemplates: () => ({ templates: mocks.empty, fetchTemplates: mocks.noop }) }));
 // Beställarvalet ersätts av en knapp så att ett klonat ärende kan skickas utan Radix-kombobox.
@@ -59,7 +70,12 @@ const draftOf = (title: string) => ({
 beforeEach(() => {
   vi.clearAllMocks();
   store.records.clear();
+  store.readDelay = null;
+  spies.writes.length = 0;
   mocks.getTicket.mockResolvedValue(mocks.ticket);
+  mocks.getTemplate.mockResolvedValue(undefined);
+  mocks.updateTicket.mockReset();
+  mocks.uploadAttachment.mockReset();
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -68,8 +84,10 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const router = { navigate: null as null | ReturnType<typeof useNavigate> };
 const NavigateProbe = () => { router.navigate = useNavigate(); return null; };
 let client: QueryClient;
-const renderAt = (url: string, entries: Array<string | { pathname: string; state: unknown }> = [url]) => {
+const renderAt = (url: string, entries: Array<string | { pathname: string; state: unknown }> = [url], options: { cached?: unknown } = {}) => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // En rad som redan ligger i cachen (t.ex. från ärendevyn) innan formuläret öppnas.
+  if (options.cached) client.setQueryData(['tickets', 'detail', 't1'], options.cached);
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
@@ -257,70 +275,227 @@ describe('TicketForm utkast på nytt ärende och klon', () => {
 });
 
 const NEWER_BASE = '2026-09-10T12:00:00Z';
-const CONFLICT = 'Ärendet har ändrats av någon annan sedan du började redigera.';
+const OWN_BASE = '2026-09-10T13:00:00Z';
+const STALE_BASE = '2026-09-07T09:00:00Z';
+const FOREIGN = 'Ärendet har ändrats av någon annan sedan du öppnade det.';
+const RELOAD = 'Läs in senaste versionen';
 const draftTitle = (key: string) => (store.records.get(key)!.value as ReturnType<typeof draftOf>).formData.title;
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 /** En kollega sparar ärendet; formulärets query hämtas om via en riktig invalidering (som useCompanies gör). */
-const colleagueSaves = async (changes: Partial<typeof mocks.ticket>) => {
-  mocks.getTicket.mockResolvedValue({ ...mocks.ticket, ...changes, updated_at: NEWER_BASE });
+const colleagueSaves = async (changes: Record<string, unknown>, from: Record<string, unknown> = mocks.ticket) => {
+  mocks.getTicket.mockResolvedValue({ ...from, ...changes, updated_at: NEWER_BASE });
   await act(() => client.invalidateQueries({ queryKey: ['tickets'] }));
 };
+const titleValue = () => (screen.getByLabelText(/^Titel/) as HTMLInputElement).value;
+const answer = () => (screen.getByLabelText(/^Dator/) as HTMLInputElement).value;
+
+// Ett ärende skapat från en mall med ett textfält, "Dator".
+const TEMPLATE = { id: 'tp1', name: 'Datormall', template_type: 'dynamic', priority: 'medium',
+  fields: [{ id: 'f1', field_name: 'dator', field_label: 'Dator', field_type: 'text', required: 0 }] };
+const answersOf = (value: string) => [{ field_name: 'dator', field_label: 'Dator', field_value: value }];
+const templated = { ...mocks.ticket, template_id: 'tp1', field_values: answersOf('PC-1') };
+/** Formulärvärden exakt som servern fyller i dem för mocks.ticket. */
+const serverFormData = () => ({ title: 'Skrivaren', description: migrateContent('Enkel text'), priority: 'medium', category: 'none', requesterId: 'c1',
+  status: 'open', notes: migrateContent('Egen anteckning'), solution: migrateContent('Byt toner'), assigned_to: '', company_id: '' });
+
+describe('TicketForm: formuläret fylls bara i från en nyhämtad rad', () => {
+  it.each([
+    [0, 0], [40, 40], [0, 40], [40, 0],
+  ])('cachad gammal rad + utkast med den färska basen (läsning %ims, hämtning %ims): återställs och skrivs aldrig över', async (read, fetch) => {
+    store.readDelay = read;
+    mocks.getTicket.mockImplementation(async () => { await delay(fetch); return mocks.ticket; });
+    store.records.set(EDIT_KEY, { value: draftOf('Utkasttitel'), baseVersion: BASE });
+    renderAt('/tickets/t1/edit', undefined, { cached: { ...mocks.ticket, title: 'Cachad rubrik', updated_at: STALE_BASE } });
+    await waitFor(() => expect(titleValue()).toBe('Utkasttitel'));
+    expect(screen.getByRole('status')).toHaveTextContent(NOTICE);
+    await settle(); await settle();
+    expect(titleValue()).toBe('Utkasttitel');
+    expect(screen.getByRole('status')).toHaveTextContent(NOTICE);
+    expect(screen.queryByText(OLD_NOTICE)).toBeNull();
+    expect(spies.remove).not.toHaveBeenCalled();
+    // Skrivs något är det utkastet självt, med samma bas — aldrig serverns eller cachens värden.
+    expect(spies.writes.filter(write => write.title !== 'Utkasttitel' || write.base !== BASE)).toEqual([]);
+    expect(draftTitle(EDIT_KEY)).toBe('Utkasttitel');
+    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
+  });
+
+  it('cachad gammal rad + utkast med den GAMLA radens bas: avgörs mot den nyhämtade versionen och väntar på val', async () => {
+    store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), baseVersion: STALE_BASE });
+    renderAt('/tickets/t1/edit', undefined, { cached: { ...mocks.ticket, title: 'Cachad rubrik', updated_at: STALE_BASE } });
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE));
+    expect(titleValue()).toBe('Skrivaren');
+    await settle();
+    expect(spies.write).not.toHaveBeenCalled();
+    expect(draftTitle(EDIT_KEY)).toBe('Gammalt utkast');
+  });
+});
 
 describe('TicketForm: serverns ärende ändras medan formuläret är öppet', () => {
-  it('orört formulär följer servern, blir inte osparat, skriver inget och behåller notisen om väntande utkast', async () => {
+  it('orört formulär: notis, inga värden ändras, inget skrivs; "Läs in senaste versionen" visar nya värden och mallsvar och erbjuder utkastet igen', async () => {
+    mocks.getTicket.mockResolvedValue(templated);
+    mocks.getTemplate.mockResolvedValue(TEMPLATE);
     store.records.set(EDIT_KEY, { value: draftOf('Gammalt utkast'), baseVersion: OTHER_BASE });
     renderAt('/tickets/t1/edit');
     expect((await title()).value).toBe('Skrivaren');
+    await waitFor(() => expect(answer()).toBe('PC-1'));
     expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE);
 
-    await colleagueSaves({ title: 'Kollegans rubrik', solution: 'Ny lösning' });
-    await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Kollegans rubrik'));
+    await colleagueSaves({ title: 'Kollegans rubrik', field_values: answersOf('PC-2') }, templated);
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(FOREIGN));
     await settle();
+    expect(titleValue()).toBe('Skrivaren');
+    expect(answer()).toBe('PC-1');
+    expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE);
     expect(screen.queryByText('Osparade ändringar')).toBeNull();
+    expect(spies.write).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD }));
+    await waitFor(() => expect(titleValue()).toBe('Kollegans rubrik'));
+    await waitFor(() => expect(answer()).toBe('PC-2'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('status')).not.toHaveTextContent(FOREIGN);
+    expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE);
+    expect(screen.getByRole('button', { name: 'Återställ utkastet' })).toBeInTheDocument();
+    await settle();
     expect(spies.write).not.toHaveBeenCalled();
     expect(spies.remove).not.toHaveBeenCalled();
-    expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE);
-    expect(screen.getByRole('status')).not.toHaveTextContent(CONFLICT);
-    expect(screen.getByRole('button', { name: 'Återställ utkastet' })).toBeInTheDocument();
     expect(draftTitle(EDIT_KEY)).toBe('Gammalt utkast');
-    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(OTHER_BASE);
   });
 
-  it('orört formulär utan utkast: ingen post skapas när servern ändras', async () => {
-    renderAt('/tickets/t1/edit');
-    await title();
-    await colleagueSaves({ priority: 'high', title: 'Kollegans rubrik' });
-    await waitFor(() => expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Kollegans rubrik'));
-    await settle();
-    expect(spies.write).not.toHaveBeenCalled();
-    expect(store.records.size).toBe(0);
-    expect(screen.queryByText('Osparade ändringar')).toBeNull();
-    expect(screen.getByRole('status')).toBeEmptyDOMElement();
-  });
-
-  it('osparade ändringar behålls, notis visas, utkastets bas står kvar och nästa öppning ber användaren välja', async () => {
+  it('osparade ändringar: notis, ändringarna och basen står kvar; "Läs in" frågar först och "Behåll innehållet" ändrar ingenting', async () => {
     renderAt('/tickets/t1/edit');
     fireEvent.change(await title(), { target: { value: 'Mitt arbete' } });
     await waitFor(() => expect(store.records.has(EDIT_KEY)).toBe(true));
-    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
 
-    await colleagueSaves({ title: 'Kollegans rubrik', solution: 'Ny lösning' });
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(CONFLICT));
-    expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Mitt arbete');
+    await colleagueSaves({ title: 'Kollegans rubrik' });
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(FOREIGN));
+    expect(titleValue()).toBe('Mitt arbete');
     expect(screen.getByText('Osparade ändringar')).toBeInTheDocument();
-    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
-
     fireEvent.change(screen.getByLabelText(/^Titel/), { target: { value: 'Mitt arbete 2' } });
     await waitFor(() => expect(draftTitle(EDIT_KEY)).toBe('Mitt arbete 2'));
     expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
-    expect(screen.getByRole('status')).toHaveTextContent(CONFLICT);
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('Dina osparade ändringar går förlorade.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Behåll innehållet' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await settle();
+    expect(titleValue()).toBe('Mitt arbete 2');
+    expect(screen.getByRole('status')).toHaveTextContent(FOREIGN);
+    expect(spies.remove).not.toHaveBeenCalled();
+    expect(draftTitle(EDIT_KEY)).toBe('Mitt arbete 2');
+    expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: RELOAD }));
+    await waitFor(() => expect(titleValue()).toBe('Kollegans rubrik'));
+    expect(store.records.has(EDIT_KEY)).toBe(false);
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+    await settle();
+    expect(store.records.has(EDIT_KEY)).toBe(false);
+    expect(screen.queryByText('Osparade ändringar')).toBeNull();
+  });
+
+  it('osparade ändringar som lämnas utan omladdning ber om ett val nästa gång formuläret öppnas', async () => {
+    renderAt('/tickets/t1/edit');
+    fireEvent.change(await title(), { target: { value: 'Mitt arbete' } });
+    await waitFor(() => expect(store.records.has(EDIT_KEY)).toBe(true));
+    await colleagueSaves({ title: 'Kollegans rubrik' });
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(FOREIGN));
 
     cleanup();
     renderAt('/tickets/t1/edit');
     expect((await title()).value).toBe('Kollegans rubrik');
     expect(screen.getByRole('status')).toHaveTextContent(OLD_NOTICE);
     expect(screen.queryByText(NOTICE)).toBeNull();
-    expect(draftTitle(EDIT_KEY)).toBe('Mitt arbete 2');
+    expect(draftTitle(EDIT_KEY)).toBe('Mitt arbete');
   });
+
+  it('ett mallsvar som en kollega ändrat skrivs inte över: efter omladdning skickar sparningen det nya svaret', async () => {
+    mocks.getTicket.mockResolvedValue(templated);
+    mocks.getTemplate.mockResolvedValue(TEMPLATE);
+    renderAt('/tickets/t1/edit');
+    await waitFor(() => expect(answer()).toBe('PC-1'));
+    await colleagueSaves({ field_values: answersOf('PC-2') }, templated);
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(FOREIGN));
+    expect(answer()).toBe('PC-1');
+    fireEvent.click(screen.getByRole('button', { name: RELOAD }));
+    await waitFor(() => expect(answer()).toBe('PC-2'));
+    // DynamicFieldsForm meddelar sina startvärden i en effekt; en användare hinner aldrig klicka före den.
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }));
+    await waitFor(() => expect(mocks.updateTicket).toHaveBeenCalledTimes(1));
+    expect(mocks.updateTicket.mock.calls[0][2]).toEqual([{ fieldName: 'dator', fieldLabel: 'Dator', fieldValue: 'PC-2' }]);
+  });
+
+  it('ett återställt utkast som bara skiljer sig i ett mallsvar räknas som osparat', async () => {
+    mocks.getTicket.mockResolvedValue(templated);
+    mocks.getTemplate.mockResolvedValue(TEMPLATE);
+    store.records.set(EDIT_KEY, { baseVersion: BASE, value: {
+      ...draftOf('x'), formData: serverFormData(), selectedTemplate: TEMPLATE,
+      customFieldValues: [{ fieldName: 'dator', fieldLabel: 'Dator', fieldValue: 'PC-9' }],
+    } });
+    renderAt('/tickets/t1/edit');
+    await waitFor(() => expect(answer()).toBe('PC-9'));
+    expect(screen.getByRole('status')).toHaveTextContent(NOTICE);
+    expect(await screen.findByText('Osparade ändringar')).toBeInTheDocument();
+  });
+
+  it('egen sparning: basen kommer från PUT-svaret; en kollegas version som landar under bilageuppladdningen visas som notis efteråt', async () => {
+    const key = ['tickets', 'detail', 't1'];
+    store.records.set(EDIT_KEY, { baseVersion: BASE, value: { ...draftOf('Mitt arbete'), pendingFiles: [new File(['x'], 'logg.txt')] } });
+    mocks.updateTicket.mockImplementation(async () => {
+      const own = { ...mocks.ticket, title: 'Mitt arbete', description: '<p>Utkast</p>', updated_at: OWN_BASE };
+      client.setQueryData(key, own);
+      return own;
+    });
+    mocks.uploadAttachment.mockImplementation(async () => {
+      client.setQueryData(key, { ...mocks.ticket, title: 'Kollegans rubrik', updated_at: NEWER_BASE });
+      return null;
+    });
+    renderAt('/tickets/t1/edit');
+    expect((await title()).value).toBe('Mitt arbete');
+    fireEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }));
+    expect(await screen.findByText(/kunde inte laddas upp/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(FOREIGN));
+    expect(titleValue()).toBe('Mitt arbete');
+  });
+
+  it('egen sparning utan kollega: ingen notis, inte ens när den egna versionen hämtas om, och utkastet får PUT-svarets bas', async () => {
+    const key = ['tickets', 'detail', 't1'];
+    const own = { ...mocks.ticket, title: 'Mitt arbete', description: '<p>Utkast</p>', updated_at: OWN_BASE };
+    store.records.set(EDIT_KEY, { baseVersion: BASE, value: { ...draftOf('Mitt arbete'), pendingFiles: [new File(['x'], 'logg.txt')] } });
+    mocks.updateTicket.mockImplementation(async () => { client.setQueryData(key, own); return own; });
+    mocks.uploadAttachment.mockResolvedValue(null);
+    renderAt('/tickets/t1/edit');
+    expect((await title()).value).toBe('Mitt arbete');
+    fireEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }));
+    expect(await screen.findByText(/kunde inte laddas upp/)).toBeInTheDocument();
+    mocks.getTicket.mockResolvedValue(own);
+    await act(() => client.invalidateQueries({ queryKey: ['tickets'] }));
+    await settle();
+    expect(screen.getByRole('status')).not.toHaveTextContent(FOREIGN);
+    await waitFor(() => expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(OWN_BASE));
+  });
+
+  it('egen sparning: basen kommer från PUT-svaret även när cachen har en annan version när sparningen löser sig', async () => {
+    const key = ['tickets', 'detail', 't1'];
+    store.records.set(EDIT_KEY, { baseVersion: BASE, value: { ...draftOf('Mitt arbete'), pendingFiles: [new File(['x'], 'logg.txt')] } });
+    mocks.updateTicket.mockImplementation(async () => {
+      // En kollegas version hinner in i cachen innan vår sparning löser sig med sin egen PUT-rad.
+      client.setQueryData(key, { ...mocks.ticket, title: 'Kollegans rubrik', updated_at: NEWER_BASE });
+      return { ...mocks.ticket, title: 'Mitt arbete', description: '<p>Utkast</p>', updated_at: OWN_BASE };
+    });
+    mocks.uploadAttachment.mockResolvedValue(null);
+    renderAt('/tickets/t1/edit');
+    expect((await title()).value).toBe('Mitt arbete');
+    fireEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }));
+    expect(await screen.findByText(/kunde inte laddas upp/)).toBeInTheDocument();
+    await waitFor(() => expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(OWN_BASE));
+    expect(screen.getByRole('status')).toHaveTextContent(FOREIGN);
+  });
+
   it('egen sparning som misslyckas (optimistisk uppdatering + återställning) ger ingen notis och behåller ändringarna', async () => {
     const key = ['tickets', 'detail', 't1'];
     mocks.updateTicket.mockImplementation(async () => {
@@ -337,8 +512,8 @@ describe('TicketForm: serverns ärende ändras medan formuläret är öppet', ()
     await waitFor(() => expect(mocks.updateTicket).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Spara ändringar' })).not.toBeDisabled());
     await settle();
-    expect((screen.getByLabelText(/^Titel/) as HTMLInputElement).value).toBe('Mitt arbete');
-    expect(screen.getByRole('status')).not.toHaveTextContent(CONFLICT);
+    expect(titleValue()).toBe('Mitt arbete');
+    expect(screen.getByRole('status')).not.toHaveTextContent(FOREIGN);
     expect(screen.getByText('Osparade ändringar')).toBeInTheDocument();
     expect(draftTitle(EDIT_KEY)).toBe('Mitt arbete');
     expect(store.records.get(EDIT_KEY)!.baseVersion).toBe(BASE);
