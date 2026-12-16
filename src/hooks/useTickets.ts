@@ -237,7 +237,7 @@ export function buildUpdateTicketMutationOptions(queryClient: QueryClient) {
           : old,
       );
     },
-    onSettled: (_data: unknown, _error: unknown, { id }: { id: string }) => {
+    onSettled: (_data: { id: string; updated: TicketRow } | undefined, _error: unknown, { id }: { id: string }) => {
       // Mark every ticket-derived view stale (lists, detail, queue, counters,
       // dashboard, reports) so they converge. Default refetchType only
       // refetches *active* queries immediately — inactive ones refetch lazily

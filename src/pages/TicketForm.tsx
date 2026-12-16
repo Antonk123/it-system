@@ -30,7 +30,7 @@ import { CategoryCombobox } from '@/components/CategoryCombobox';
 import { TemplateCombobox } from '@/components/TemplateCombobox';
 import { DynamicFieldsForm } from '@/components/DynamicFieldsForm';
 import ErrorBoundary from '@/components/ErrorBoundary';
-import { CustomFieldInput, api } from '@/lib/api';
+import { CustomFieldInput, TicketRow, api } from '@/lib/api';
 import { parseServerDate } from '@/lib/date';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -77,10 +77,19 @@ type TicketFormValues = typeof EMPTY_FORM_DATA;
 const FORM_FIELDS = Object.keys(EMPTY_FORM_DATA) as Array<keyof TicketFormValues>;
 const sameFormValues = (a: TicketFormValues, b: TicketFormValues) => FORM_FIELDS.every(field => a[field] === b[field]);
 /**
- * Serverversionen formuläret senast fylldes i från. "Osparade ändringar" och utkastets bas mäts mot den,
- * aldrig mot den levande queryn: en refetch får inte göra ett orört formulär smutsigt.
+ * Serverversionen formuläret fylldes i från (eller som vår egen sparning skapade): fält, mallsvar och mall.
+ * "Osparade ändringar" och utkastets bas mäts mot den, aldrig mot den levande queryn. Formuläret ändras
+ * aldrig av serverdata efter att det fyllts i; en annan version visas som en notis med "Läs in senaste versionen".
  */
-type ServerSnapshot = { base: string | undefined; values: TicketFormValues };
+type ServerSnapshot = { base: string | undefined; values: TicketFormValues; answers: CustomFieldInput[]; templateId: string | null };
+const answersFromRow = (row: TicketRow): CustomFieldInput[] => (row.field_values ?? []).map(fv => ({
+  fieldName: fv.field_name,
+  fieldLabel: fv.field_label,
+  fieldValue: fv.field_value || '',
+}));
+const answersSignature = (values: CustomFieldInput[]) => JSON.stringify(
+  values.map((v) => ({ n: v.fieldName, v: v.fieldValue ?? '' })).sort((a, b) => a.n.localeCompare(b.n))
+);
 
 /** Formulärvärden för ett sparat ärende. Populering och "osparade ändringar" jämför mot samma värden. */
 const formValuesFromTicket = (ticket: Ticket): TicketFormValues => ({
@@ -94,6 +103,12 @@ const formValuesFromTicket = (ticket: Ticket): TicketFormValues => ({
   solution: ticket.solution ? migrateContent(ticket.solution) : '',
   assigned_to: ticket.assignedTo || '',
   company_id: ticket.companyId || '',
+});
+const snapshotFromRow = (row: TicketRow): ServerSnapshot => ({
+  base: row.updated_at,
+  values: formValuesFromTicket(mapTicketRow(row)),
+  answers: answersFromRow(row),
+  templateId: row.template_id ?? null,
 });
 
 const LookupError = ({ message, onRetry }: { message: string; onRetry: () => void }) => (
@@ -109,7 +124,7 @@ const LookupError = ({ message, onRetry }: { message: string; onRetry: () => voi
  * fält, utkastet sparas lokalt (IndexedDB) tills formuläret skickas, och
  * handleSubmit sparar fält och inbäddade bilder atomärt före övriga bilagor/checklista.
  */
-const TicketForm = ({ selfService = false, embedded = false }: { selfService?: boolean; embedded?: boolean }) => {
+const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfService?: boolean; embedded?: boolean; onReload?: () => void }) => {
   const { confirm, confirmationDialog } = useConfirmDiscard();
   const { id } = useParams();
   const navigate = useNavigate();
@@ -163,13 +178,17 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   // fallback read useTickets()'s own unfiltered list cache — a distinct cache
   // key from any filtered list view, so it was never warm once that list query
   // was removed (M9); it only ever existed as a side effect of the extra fetch.
-  const { data: ticketDetailRow, error: ticketLoadError, refetch: refetchTicket } = useQuery({
+  const { data: ticketDetailRow, error: ticketLoadError, refetch: refetchTicket, isFetchedAfterMount } = useQuery({
     queryKey: ticketKeys.detail(id || ''),
     queryFn: () => api.getTicket(id!),
     enabled: isEditing && !!id,
+    // Formuläret fylls bara i från data som hämtats efter monteringen, aldrig från en cachad rad.
+    refetchOnMount: 'always',
     // Ett saknat ärende (404) blir inte bättre av ett nytt försök.
     retry: (failureCount, error) => getErrorStatus(error) !== 404 && failureCount < 1,
   });
+  // Raden som formuläret och utkastsbeslutet får utgå från: hämtad efter monteringen och utan fel.
+  const freshRow = isEditing && isFetchedAfterMount && !ticketLoadError ? ticketDetailRow : undefined;
   // Memoisera så referensen bara ändras när underliggande data faktiskt ändras.
   // Tidigare anropades mapTicketRow inline → NY referens varje render → populerings-
   // effekten nedan (dep [existingTicket]) kördes om vid varje render → setFormData i
@@ -189,10 +208,6 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     serverSnapshotRef.current = next;
     setServerSnapshotState(next);
   }, []);
-  // Servern har en nyare version än den användarens osparade ändringar gjordes mot.
-  const [serverChanged, setServerChanged] = useState(false);
-  // Satt av en lyckad egen sparning: nästa serverversion är vår egen, inte en kollegas.
-  const ownSaveRef = useRef(false);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [pendingChecklistItems, setPendingChecklistItems] = useState<{ id: string; label: string; completed: boolean }[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -250,11 +265,9 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   }, [supportMode, supportContentPresent]);
   const draft = useTicketDraft(`user:${currentUser?.id}:ticket:${id || (supportMode ? 'support' : 'new')}`, draftValue, (hasUnsavedChanges || !!failedUploads), saved => {
     restoredDraft.current = true;
-    // Utkastet ersätter formulärets värden, men "osparat" mäts fortfarande mot serverversionen.
-    // Finns redan en ögonblicksbild (väntande utkast som användaren valde att återställa) står den kvar.
-    if (isEditing && existingTicket && ticketDetailRow && !serverSnapshotRef.current) {
-      setServerSnapshot({ base: ticketDetailRow.updated_at, values: formValuesFromTicket(existingTicket) });
-    }
+    // Utkastet ersätter formulärets värden (även mallsvaren), men "osparat" mäts fortfarande mot
+    // serverversionen — fält OCH mallsvar. Finns redan en ögonblicksbild står den kvar.
+    if (isEditing && freshRow && !serverSnapshotRef.current) setServerSnapshot(snapshotFromRow(freshRow));
     setFormData(saved.formData); setSelectedTemplate(saved.selectedTemplate); setCustomFieldValues(saved.customFieldValues);
     setEditInitialFieldValues(saved.customFieldValues); imageState.setImages(saved.images); setSubmissionKey(saved.submissionKey);
     setFailedUploads(saved.failedUploads || null);
@@ -262,9 +275,9 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   }, {
     // Redigering: utkastet jämförs mot ärendets serverversion (updated_at), inte mot någon klocka, och
     // beslutet väntar tills ärendet är laddat. Klon: det befintliga utkastet lämnas orört.
-    // Basen följer ögonblicksbilden: den står kvar på versionen användarens ändringar gjordes mot.
-    hold: isEditing && !ticketDetailRow,
-    base: isEditing ? (serverSnapshot ? serverSnapshot.base : ticketDetailRow?.updated_at) : undefined,
+    // Beslutet tas mot den nyhämtade raden; därefter bär varje skrivning ögonblicksbildens bas.
+    hold: isEditing && !freshRow,
+    base: isEditing ? (serverSnapshot ? serverSnapshot.base : freshRow?.updated_at) : undefined,
     skip: !isEditing && !!location.state?.cloneData,
   });
   useEffect(() => {
@@ -279,62 +292,43 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   }, []);
 
   // Redigering: har användaren ändrat något jämfört med versionen formuläret fylldes i från?
-  // null tills formuläret har fyllts i (det tomma formuläret får aldrig jämföras med ärendet).
+  // Mallsvaren jämförs med serverns svar i ögonblicksbilden — inte med editInitialFieldValues, som efter
+  // ett återställt utkast är utkastets egna svar. null tills formuläret har fyllts i.
   const editDirty = useMemo(() => {
     if (!serverSnapshot) return null;
-    const fieldSnapshot = (values: CustomFieldInput[]) => JSON.stringify(
-      values.map((v) => ({ n: v.fieldName, v: v.fieldValue ?? '' })).sort((a, b) => a.n.localeCompare(b.n))
-    );
     return !sameFormValues(formData, serverSnapshot.values) ||
-      (customFieldValues.length > 0 && fieldSnapshot(editInitialFieldValues) !== fieldSnapshot(customFieldValues)) ||
+      (customFieldValues.length > 0 && answersSignature(serverSnapshot.answers) !== answersSignature(customFieldValues)) ||
       pendingFiles.length > 0 ||
       pendingChecklistItems.length > 0;
-  }, [serverSnapshot, formData, customFieldValues, editInitialFieldValues, pendingFiles, pendingChecklistItems]);
+  }, [serverSnapshot, formData, customFieldValues, pendingFiles, pendingChecklistItems]);
 
-  // Fyll i formuläret från servern, och avgör vad som händer när serverns ärende ändras medan det är öppet
-  // (refetch efter invalidering, fönsterfokus, TicketDetail i samma cache):
-  // - orört formulär: följ servern (nya värden, ny ögonblicksbild, ny bas), förblir rent och skriver inget;
-  // - osparade ändringar: behåll dem, behåll basen (konfliktregeln gäller vid nästa öppning) och visa en notis;
-  // - vår egen sparning: anta serverns version utan notis. Under sparningen (optimistisk uppdatering,
-  //   ev. återställning vid fel) avgörs ingenting; effekten körs igen när isSubmitting blir false.
+  // Fyll i formuläret EN gång, från raden som hämtats efter monteringen. Därefter ändrar serverdata aldrig
+  // formuläret: en annan version visas som en notis (foreignChange) och läses in bara när användaren väljer det.
+  // Har utkastet redan återställts (samma commit eller tidigare) finns ögonblicksbilden och inget skrivs över.
   useEffect(() => {
-    if (!existingTicket || !ticketDetailRow || isSubmitting) return;
-    const ownSave = ownSaveRef.current;
-    ownSaveRef.current = false;
-    const next: ServerSnapshot = { base: ticketDetailRow.updated_at, values: formValuesFromTicket(existingTicket) };
-    const current = serverSnapshotRef.current;
-    if (current && current.base === next.base && sameFormValues(current.values, next.values)) return;
-    if (ownSave && current) {
-      setServerSnapshot(next);
-      setServerChanged(false);
-      return;
-    }
-    if (!current || editDirty === false) {
-      setServerSnapshot(next);
-      setFormData(next.values);
-      setServerChanged(false);
-      // Show fields that already have content (Pitfall 2: existing content must always be visible)
-      setShowSolution(shown => (current ? shown : false) || !!existingTicket.solution);
-      setShowNotes(shown => (current ? shown : false) || !!existingTicket.notes);
-      return;
-    }
-    if (editDirty) setServerChanged(true);
-  }, [existingTicket, ticketDetailRow, isSubmitting, editDirty, setServerSnapshot]);
+    if (!freshRow || serverSnapshotRef.current) return;
+    const snapshot = snapshotFromRow(freshRow);
+    setServerSnapshot(snapshot);
+    setFormData(snapshot.values);
+    // Show fields that already have content (Pitfall 2: existing content must always be visible)
+    setShowSolution(!!snapshot.values.solution);
+    setShowNotes(!!snapshot.values.notes);
+  }, [freshRow, setServerSnapshot]);
+
+  // Servern har en annan version än den formuläret bygger på (och den är inte vår egen sparning, vars bas
+  // sätts från PUT-svaret). Under en sparning visas inget; det avgörs när sparningen är klar.
+  const foreignChange = isEditing && !isSubmitting && !!serverSnapshot && !!ticketDetailRow && ticketDetailRow.updated_at !== serverSnapshot.base;
 
   // Load dynamic field values when editing a ticket that was created from a
-  // template. Keyed on the ticket id and template id (not the row object) so a
-  // background refetch of the detail query never overwrites what the user typed.
-  const loadedTicketId = ticketDetailRow?.id;
-  const loadedTemplateId = ticketDetailRow?.template_id;
+  // template. Utgår från ögonblicksbilden (den nyhämtade raden formuläret fylldes i från), aldrig från
+  // en cachad eller senare hämtad rad, så mallsvaren hör till samma version som fälten och basen.
+  const populated = !!serverSnapshot;
+  const loadedTemplateId = serverSnapshot?.templateId ?? null;
   useEffect(() => {
-    if (!isEditing || !ticketDetailRow || !loadedTemplateId) return;
+    if (!isEditing || !populated || !loadedTemplateId) return;
 
     let isCancelled = false;
-    const savedValues = (ticketDetailRow.field_values ?? []).map((fv) => ({
-      fieldName: fv.field_name,
-      fieldLabel: fv.field_label,
-      fieldValue: fv.field_value || '',
-    }));
+    const savedValues = serverSnapshotRef.current?.answers ?? [];
 
     const loadTemplate = async (templateId: string) => {
       setIsLoadingTemplate(true);
@@ -384,8 +378,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     return () => {
       isCancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isEditing, loadedTicketId, loadedTemplateId, templateReloadKey]);
+  }, [isEditing, populated, loadedTemplateId, templateReloadKey]);
 
   // Clone pre-fill: populate form from cloneData passed via location.state
   useEffect(() => {
@@ -651,8 +644,16 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     try {
       if (isEditing && id) {
         // null (inte undefined) rensar fältet på servern; undefined försvinner ur JSON och lämnar gamla värdet.
-        await updateTicket(id, { ...submitFormData, submission: { images: imageState.referenced({ formData, customFieldValues }) }, assigned_to: formData.assigned_to || null, company_id: formData.company_id || null }, customFieldValues.length > 0 ? customFieldValues : undefined);
-        ownSaveRef.current = true;
+        const savedRow = await updateTicket(id, { ...submitFormData, submission: { images: imageState.referenced({ formData, customFieldValues }) }, assigned_to: formData.assigned_to || null, company_id: formData.company_id || null }, customFieldValues.length > 0 ? customFieldValues : undefined);
+        // Vår egen version: basen tas från raden PUT-svaret gav och värdena från det som skickades. Varje
+        // annan updated_at som hämtas efter detta — även under bilageuppladdningen nedan — är någon annans.
+        const previous = serverSnapshotRef.current;
+        setServerSnapshot({
+          base: savedRow?.updated_at ?? previous?.base,
+          values: { ...formData },
+          answers: customFieldValues.length > 0 ? customFieldValues : previous?.answers ?? [],
+          templateId: previous?.templateId ?? null,
+        });
 
         const { failedFiles, checklistFailed } = await saveExtras(id, pendingFiles, pendingChecklistItems.map(i => i.label));
 
@@ -759,14 +760,12 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     setSelectedTemplate(null);
     setCustomFieldValues([]);
     setEditInitialFieldValues([]);
-    if (isEditing && existingTicket) {
-      const values = formValuesFromTicket(existingTicket);
-      // Formuläret följer nu serverns aktuella version; där finns inga osparade ändringar kvar att varna för.
-      setServerSnapshot({ base: ticketDetailRow?.updated_at, values });
-      setServerChanged(false);
-      setFormData(values);
-      setShowSolution(!!existingTicket.solution);
-      setShowNotes(!!existingTicket.notes);
+    const snapshot = serverSnapshotRef.current;
+    if (isEditing && snapshot) {
+      // Tillbaka till versionen formuläret fylldes i från (inte den levande queryn), mallsvar inräknade.
+      setFormData(snapshot.values);
+      setShowSolution(!!snapshot.values.solution);
+      setShowNotes(!!snapshot.values.notes);
       setTemplateReloadKey(key => key + 1);
     } else {
       setFormData(EMPTY_FORM_DATA);
@@ -774,6 +773,17 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     titleRef.current?.focus();
     toast.success('Utkastet slängdes');
     await discarding;
+  };
+
+  // "Läs in senaste versionen": montera om formuläret så att den nyhämtade versionen fyller i allt,
+  // mallsvar inräknade. Osparade ändringar kastas bara efter bekräftelse (då raderas även utkastet);
+  // ett orört formulär behåller sitt väntande utkast, som erbjuds igen efter omladdningen.
+  const handleReloadLatest = async () => {
+    if (hasUnsavedChanges) {
+      if (!await confirm('Dina osparade ändringar går förlorade.', 'Läs in senaste versionen')) return;
+      await clearDraft();
+    }
+    onReload?.();
   };
 
   const handleRestorePendingDraft = () => {
@@ -802,7 +812,8 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     }
   };
 
-  if (isEditing && ticketLoadError && !ticketDetailRow) {
+  // Ingen ifylld version och den nya hämtningen misslyckades: visa felet, inte en cachad rad.
+  if (isEditing && ticketLoadError && !serverSnapshot) {
     return (
       <TicketLoadError error={ticketLoadError} onRetry={() => void refetchTicket()} />
     );
@@ -985,10 +996,15 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
                   </span>
                 </div>
               )}
-              {serverChanged && (
-                <p className="rounded-md border border-border bg-muted/50 px-4 py-3 text-sm">
-                  Ärendet har ändrats av någon annan sedan du började redigera.
-                </p>
+              {foreignChange && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-4 py-3 text-sm">
+                  <span>Ärendet har ändrats av någon annan sedan du öppnade det.</span>
+                  {onReload && (
+                    <Button type="button" variant="outline" size="sm" className="min-h-11 md:min-h-8" onClick={() => void handleReloadLatest()}>
+                      Läs in senaste versionen
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
             {draft.restoreError && <p role="alert" className="text-sm text-destructive">Det sparade utkastet kunde inte återställas. Du kan fylla i ett nytt ärende.</p>}
@@ -1479,6 +1495,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
 };
 
 // Remount when draft ownership or edited ticket changes; state must never cross scopes.
+// `reloads` räknas upp av "Läs in senaste versionen": en ny montering kör samma färska inläsning som vid öppning.
 // Klon ingår: ett klonformulär som blir ett vanligt nytt ärende (samma route, utan state) skulle annars
 // skriva de klonade värdena över användarens utkast i stället för att läsa och återställa det.
 const ScopedTicketForm = ({ selfService = false, embedded = false }: { selfService?: boolean; embedded?: boolean }) => {
@@ -1487,6 +1504,8 @@ const ScopedTicketForm = ({ selfService = false, embedded = false }: { selfServi
   const location = useLocation();
   const supportMode = new URLSearchParams(location.search).get('support') === '1';
   const clone = !id && !!location.state?.cloneData;
-  return <TicketForm selfService={selfService} embedded={embedded} key={`${user?.id}:${id || 'new'}:${selfService || supportMode}:${clone}`} />;
+  const [reloads, setReloads] = useState(0);
+  const reload = useCallback(() => setReloads(count => count + 1), []);
+  return <TicketForm selfService={selfService} embedded={embedded} onReload={reload} key={`${user?.id}:${id || 'new'}:${selfService || supportMode}:${clone}:${reloads}`} />;
 };
 export default ScopedTicketForm;

@@ -31,9 +31,12 @@ export const useTicketMutations = () => {
     [addTicketMutation]
   );
 
+  // Löser sig med raden PUT-svaret gav (inklusive serverns nya updated_at), så att anroparen
+  // vet exakt vilken version den egna sparningen skapade. Anropare som inte behöver den ignorerar värdet.
   const updateTicket = useCallback(
     async (id: string, updates: TicketUpdates, customFields?: CustomFieldInput[]) => {
-      await updateTicketMutation.mutateAsync({ id, updates, customFields });
+      const { updated } = await updateTicketMutation.mutateAsync({ id, updates, customFields });
+      return updated;
     },
     [updateTicketMutation]
   );
