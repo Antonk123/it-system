@@ -73,8 +73,17 @@ const EMPTY_FORM_DATA = {
   company_id: '' as string,
 };
 
+type TicketFormValues = typeof EMPTY_FORM_DATA;
+const FORM_FIELDS = Object.keys(EMPTY_FORM_DATA) as Array<keyof TicketFormValues>;
+const sameFormValues = (a: TicketFormValues, b: TicketFormValues) => FORM_FIELDS.every(field => a[field] === b[field]);
+/**
+ * Serverversionen formuläret senast fylldes i från. "Osparade ändringar" och utkastets bas mäts mot den,
+ * aldrig mot den levande queryn: en refetch får inte göra ett orört formulär smutsigt.
+ */
+type ServerSnapshot = { base: string | undefined; values: TicketFormValues };
+
 /** Formulärvärden för ett sparat ärende. Populering och "osparade ändringar" jämför mot samma värden. */
-const formValuesFromTicket = (ticket: Ticket): typeof EMPTY_FORM_DATA => ({
+const formValuesFromTicket = (ticket: Ticket): TicketFormValues => ({
   title: ticket.title,
   description: migrateContent(ticket.description),
   priority: ticket.priority,
@@ -172,6 +181,18 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   );
 
   const [formData, setFormData] = useState(EMPTY_FORM_DATA);
+  // Redigering: serverversionen formuläret fylldes i från (null tills ärendet har fyllts i).
+  // Ref:en speglar state så att utkastets restore och populeringen ser samma värde i samma commit.
+  const [serverSnapshot, setServerSnapshotState] = useState<ServerSnapshot | null>(null);
+  const serverSnapshotRef = useRef<ServerSnapshot | null>(null);
+  const setServerSnapshot = useCallback((next: ServerSnapshot) => {
+    serverSnapshotRef.current = next;
+    setServerSnapshotState(next);
+  }, []);
+  // Servern har en nyare version än den användarens osparade ändringar gjordes mot.
+  const [serverChanged, setServerChanged] = useState(false);
+  // Satt av en lyckad egen sparning: nästa serverversion är vår egen, inte en kollegas.
+  const ownSaveRef = useRef(false);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [pendingChecklistItems, setPendingChecklistItems] = useState<{ id: string; label: string; completed: boolean }[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -229,8 +250,11 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   }, [supportMode, supportContentPresent]);
   const draft = useTicketDraft(`user:${currentUser?.id}:ticket:${id || (supportMode ? 'support' : 'new')}`, draftValue, (hasUnsavedChanges || !!failedUploads), saved => {
     restoredDraft.current = true;
-    populatedTicketIdRef.current = id || null;
-    setPopulatedId(id || null);
+    // Utkastet ersätter formulärets värden, men "osparat" mäts fortfarande mot serverversionen.
+    // Finns redan en ögonblicksbild (väntande utkast som användaren valde att återställa) står den kvar.
+    if (isEditing && existingTicket && ticketDetailRow && !serverSnapshotRef.current) {
+      setServerSnapshot({ base: ticketDetailRow.updated_at, values: formValuesFromTicket(existingTicket) });
+    }
     setFormData(saved.formData); setSelectedTemplate(saved.selectedTemplate); setCustomFieldValues(saved.customFieldValues);
     setEditInitialFieldValues(saved.customFieldValues); imageState.setImages(saved.images); setSubmissionKey(saved.submissionKey);
     setFailedUploads(saved.failedUploads || null);
@@ -238,8 +262,9 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
   }, {
     // Redigering: utkastet jämförs mot ärendets serverversion (updated_at), inte mot någon klocka, och
     // beslutet väntar tills ärendet är laddat. Klon: det befintliga utkastet lämnas orört.
+    // Basen följer ögonblicksbilden: den står kvar på versionen användarens ändringar gjordes mot.
     hold: isEditing && !ticketDetailRow,
-    base: isEditing ? ticketDetailRow?.updated_at : undefined,
+    base: isEditing ? (serverSnapshot ? serverSnapshot.base : ticketDetailRow?.updated_at) : undefined,
     skip: !isEditing && !!location.state?.cloneData,
   });
   useEffect(() => {
@@ -253,23 +278,48 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     setCustomFieldValues(values);
   }, []);
 
-  // Populera formuläret EN gång per laddat ärende-id. Utan denna guard skulle en
-  // bakgrunds-refetch av detalj-queryn köra setFormData igen och skriva över
-  // användarens osparade ändringar.
-  const populatedTicketIdRef = useRef<string | null>(null);
-  // Samma sak som ref:en men som state: dirty-kontrollen får inte jämföra det tomma
-  // formuläret med ärendet under renderingen mellan "ärendet laddat" och "formuläret ifyllt".
-  const [populatedId, setPopulatedId] = useState<string | null>(null);
+  // Redigering: har användaren ändrat något jämfört med versionen formuläret fylldes i från?
+  // null tills formuläret har fyllts i (det tomma formuläret får aldrig jämföras med ärendet).
+  const editDirty = useMemo(() => {
+    if (!serverSnapshot) return null;
+    const fieldSnapshot = (values: CustomFieldInput[]) => JSON.stringify(
+      values.map((v) => ({ n: v.fieldName, v: v.fieldValue ?? '' })).sort((a, b) => a.n.localeCompare(b.n))
+    );
+    return !sameFormValues(formData, serverSnapshot.values) ||
+      (customFieldValues.length > 0 && fieldSnapshot(editInitialFieldValues) !== fieldSnapshot(customFieldValues)) ||
+      pendingFiles.length > 0 ||
+      pendingChecklistItems.length > 0;
+  }, [serverSnapshot, formData, customFieldValues, editInitialFieldValues, pendingFiles, pendingChecklistItems]);
+
+  // Fyll i formuläret från servern, och avgör vad som händer när serverns ärende ändras medan det är öppet
+  // (refetch efter invalidering, fönsterfokus, TicketDetail i samma cache):
+  // - orört formulär: följ servern (nya värden, ny ögonblicksbild, ny bas), förblir rent och skriver inget;
+  // - osparade ändringar: behåll dem, behåll basen (konfliktregeln gäller vid nästa öppning) och visa en notis;
+  // - vår egen sparning: anta serverns version utan notis. Under sparningen (optimistisk uppdatering,
+  //   ev. återställning vid fel) avgörs ingenting; effekten körs igen när isSubmitting blir false.
   useEffect(() => {
-    if (existingTicket && populatedTicketIdRef.current !== (id ?? null)) {
-      populatedTicketIdRef.current = id ?? null;
-      setPopulatedId(id ?? null);
-      setFormData(formValuesFromTicket(existingTicket));
-      // Show fields that already have content (Pitfall 2: existing content must always be visible)
-      setShowSolution(!!existingTicket.solution);
-      setShowNotes(!!(existingTicket.notes));
+    if (!existingTicket || !ticketDetailRow || isSubmitting) return;
+    const ownSave = ownSaveRef.current;
+    ownSaveRef.current = false;
+    const next: ServerSnapshot = { base: ticketDetailRow.updated_at, values: formValuesFromTicket(existingTicket) };
+    const current = serverSnapshotRef.current;
+    if (current && current.base === next.base && sameFormValues(current.values, next.values)) return;
+    if (ownSave && current) {
+      setServerSnapshot(next);
+      setServerChanged(false);
+      return;
     }
-  }, [existingTicket, id]);
+    if (!current || editDirty === false) {
+      setServerSnapshot(next);
+      setFormData(next.values);
+      setServerChanged(false);
+      // Show fields that already have content (Pitfall 2: existing content must always be visible)
+      setShowSolution(shown => (current ? shown : false) || !!existingTicket.solution);
+      setShowNotes(shown => (current ? shown : false) || !!existingTicket.notes);
+      return;
+    }
+    if (editDirty) setServerChanged(true);
+  }, [existingTicket, ticketDetailRow, isSubmitting, editDirty, setServerSnapshot]);
 
   // Load dynamic field values when editing a ticket that was created from a
   // template. Keyed on the ticket id and template id (not the row object) so a
@@ -409,44 +459,15 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
 
   // Track unsaved changes
   useEffect(() => {
-    if (existingTicket) {
-      if (populatedId !== (id ?? null)) return;
-      // Build a comparable snapshot of saved customFieldValues from the ticket
-      // so a change in any dynamic field flips the dirty flag too.
-      const savedFieldSnapshot = JSON.stringify(
-        editInitialFieldValues
-          .map((v) => ({ n: v.fieldName, v: v.fieldValue ?? '' }))
-          .sort((a, b) => a.n.localeCompare(b.n))
-      );
-      const currentFieldSnapshot = JSON.stringify(
-        customFieldValues
-          .map((v) => ({ n: v.fieldName, v: v.fieldValue ?? '' }))
-          .sort((a, b) => a.n.localeCompare(b.n))
-      );
-
-      const saved = formValuesFromTicket(existingTicket);
-      const hasChanges =
-        formData.title !== saved.title ||
-        formData.description !== saved.description ||
-        formData.priority !== saved.priority ||
-        formData.status !== saved.status ||
-        formData.category !== saved.category ||
-        formData.requesterId !== saved.requesterId ||
-        formData.notes !== saved.notes ||
-        formData.solution !== saved.solution ||
-        formData.assigned_to !== saved.assigned_to ||
-        formData.company_id !== saved.company_id ||
-        (customFieldValues.length > 0 && savedFieldSnapshot !== currentFieldSnapshot) ||
-        pendingFiles.length > 0 ||
-        pendingChecklistItems.length > 0;
-
-      setHasUnsavedChanges(hasChanges);
-    } else if (!isEditing) {
+    if (isEditing) {
+      // Mätt mot ögonblicksbilden (se editDirty), inte mot den levande queryn.
+      if (editDirty !== null) setHasUnsavedChanges(editDirty);
+    } else {
       // For new tickets, mark as unsaved if any data is entered
       const hasData = formData.title || formData.description.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim() || /<img\b/i.test(formData.description) || formData.requesterId || pendingFiles.length || pendingChecklistItems.length || customFieldValues.some(v => v.fieldValue) || formData.notes || formData.solution || imageState.images.length;
       setHasUnsavedChanges(!!hasData);
     }
-  }, [formData, existingTicket, isEditing, pendingFiles, pendingChecklistItems, customFieldValues, editInitialFieldValues, imageState.images.length, populatedId, id]);
+  }, [formData, editDirty, isEditing, pendingFiles, pendingChecklistItems, customFieldValues, imageState.images.length]);
 
   // Prevent navigation with unsaved changes
   useEffect(() => {
@@ -631,6 +652,7 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
       if (isEditing && id) {
         // null (inte undefined) rensar fältet på servern; undefined försvinner ur JSON och lämnar gamla värdet.
         await updateTicket(id, { ...submitFormData, submission: { images: imageState.referenced({ formData, customFieldValues }) }, assigned_to: formData.assigned_to || null, company_id: formData.company_id || null }, customFieldValues.length > 0 ? customFieldValues : undefined);
+        ownSaveRef.current = true;
 
         const { failedFiles, checklistFailed } = await saveExtras(id, pendingFiles, pendingChecklistItems.map(i => i.label));
 
@@ -738,7 +760,11 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
     setCustomFieldValues([]);
     setEditInitialFieldValues([]);
     if (isEditing && existingTicket) {
-      setFormData(formValuesFromTicket(existingTicket));
+      const values = formValuesFromTicket(existingTicket);
+      // Formuläret följer nu serverns aktuella version; där finns inga osparade ändringar kvar att varna för.
+      setServerSnapshot({ base: ticketDetailRow?.updated_at, values });
+      setServerChanged(false);
+      setFormData(values);
       setShowSolution(!!existingTicket.solution);
       setShowNotes(!!existingTicket.notes);
       setTemplateReloadKey(key => key + 1);
@@ -958,6 +984,11 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
                     </Button>
                   </span>
                 </div>
+              )}
+              {serverChanged && (
+                <p className="rounded-md border border-border bg-muted/50 px-4 py-3 text-sm">
+                  Ärendet har ändrats av någon annan sedan du började redigera.
+                </p>
               )}
             </div>
             {draft.restoreError && <p role="alert" className="text-sm text-destructive">Det sparade utkastet kunde inte återställas. Du kan fylla i ett nytt ärende.</p>}
@@ -1448,11 +1479,14 @@ const TicketForm = ({ selfService = false, embedded = false }: { selfService?: b
 };
 
 // Remount when draft ownership or edited ticket changes; state must never cross scopes.
+// Klon ingår: ett klonformulär som blir ett vanligt nytt ärende (samma route, utan state) skulle annars
+// skriva de klonade värdena över användarens utkast i stället för att läsa och återställa det.
 const ScopedTicketForm = ({ selfService = false, embedded = false }: { selfService?: boolean; embedded?: boolean }) => {
   const { id } = useParams();
   const { user } = useAuth();
   const location = useLocation();
   const supportMode = new URLSearchParams(location.search).get('support') === '1';
-  return <TicketForm selfService={selfService} embedded={embedded} key={`${user?.id}:${id || 'new'}:${selfService || supportMode}`} />;
+  const clone = !id && !!location.state?.cloneData;
+  return <TicketForm selfService={selfService} embedded={embedded} key={`${user?.id}:${id || 'new'}:${selfService || supportMode}:${clone}`} />;
 };
 export default ScopedTicketForm;
