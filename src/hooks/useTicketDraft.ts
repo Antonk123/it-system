@@ -37,6 +37,12 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
   const cleared = useRef(false);
   const hadContent = useRef(false);
   const pendingValue = useRef<T | null>(null);
+  // Var formuläret redan osparat när det väntande utkastet visades, kom osparat-läget inte från användaren
+  // (t.ex. normaliserade startvärden). Då ersätts utkastet inte förrän formuläret har varit rent en gång och
+  // sedan ändras igen — den ändringen är användarens. Spärren släpps också när användaren väljer.
+  const pendingLocked = useRef(false);
+  // Satt från "Släng utkastet" tills formuläret är rent igen (se discard nedan).
+  const discarding = useRef(false);
   const baseRef = useRef(base); baseRef.current = base;
   const skipRef = useRef(skip); skipRef.current = skip;
   const queue = useRef(Promise.resolve<unknown>(undefined));
@@ -56,7 +62,7 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
     if (draft) {
       if (!isValidTicketDraft(draft.value)) setRestoreError(true);
       else if (base !== undefined && draft.baseVersion !== base) {
-        pendingValue.current = draft.value; setPendingDraft(true);
+        pendingValue.current = draft.value; pendingLocked.current = dirtyRef.current; setPendingDraft(true);
       } else {
         hadContent.current = true; restoreRef.current(draft.value); setRestored(true);
       }
@@ -65,6 +71,7 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
   }, [loaded, hold, base, key]);
   const save = useCallback(() => {
     if (cleared.current || skipRef.current) return;
+    if (pendingValue.current && pendingLocked.current) return;
     const snapshot = latest.current;
     const version = baseRef.current;
     // Användaren har börjat skriva utan att välja: det gamla utkastet ersätts av det nya.
@@ -73,7 +80,13 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
   }, [key]);
   useEffect(() => {
     if (!ready) return;
-    if (dirty) hadContent.current = true;
+    if (pendingValue.current && pendingLocked.current) {
+      if (!dirty) pendingLocked.current = false;
+      return;
+    }
+    // Under en kastning är `dirty` fortfarande det gamla (formulärets state hinner inte ikapp förrän nästa
+    // render); det får inte återaktivera sparandet, annars skrivs det återställda formuläret som nytt utkast.
+    if (dirty && !discarding.current) hadContent.current = true;
     if (!hadContent.current) return;
     // Immediate queued snapshots: a file picker/background transition must not beat a debounce.
     save();
@@ -99,13 +112,13 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
    * återställts (dirty blir false) — annars skulle det halvt återställda formuläret
    * hinna skrivas tillbaka som ett nytt utkast.
    */
-  const discarding = useRef(false);
   const discard = useCallback(async () => {
     if (skipRef.current) return;
     cleared.current = true;
     discarding.current = true;
     hadContent.current = false;
     pendingValue.current = null;
+    pendingLocked.current = false;
     setRestored(false);
     setPendingDraft(false);
     await queue.current;
@@ -122,6 +135,7 @@ export function useTicketDraft<T>(key: string, value: T, dirty: boolean, restore
     const draft = pendingValue.current;
     if (!draft) return;
     pendingValue.current = null;
+    pendingLocked.current = false;
     hadContent.current = true;
     restoreRef.current(draft);
     setPendingDraft(false);

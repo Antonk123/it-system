@@ -189,15 +189,6 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
   });
   // Raden som formuläret och utkastsbeslutet får utgå från: hämtad efter monteringen och utan fel.
   const freshRow = isEditing && isFetchedAfterMount && !ticketLoadError ? ticketDetailRow : undefined;
-  // Memoisera så referensen bara ändras när underliggande data faktiskt ändras.
-  // Tidigare anropades mapTicketRow inline → NY referens varje render → populerings-
-  // effekten nedan (dep [existingTicket]) kördes om vid varje render → setFormData i
-  // en oändlig loop → React kapade den och formuläret frös på serverns värden
-  // (man kunde inte ändra beställare m.m. — valet "snäppte tillbaka").
-  const existingTicket = useMemo(
-    () => (isEditing && ticketDetailRow ? mapTicketRow(ticketDetailRow) : null),
-    [isEditing, ticketDetailRow]
-  );
 
   const [formData, setFormData] = useState(EMPTY_FORM_DATA);
   // Redigering: serverversionen formuläret fylldes i från (null tills ärendet har fyllts i).
@@ -224,6 +215,13 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
   const [customFieldValues, setCustomFieldValues] = useState<CustomFieldInput[]>([]);
+  // Redigering: mallsvaren som formuläret visade när ärendets mall laddats för den här monteringen (eller
+  // serverns svar när ett utkast återställts, eller det vi själva sparade). null = ännu inte fastställt.
+  const [answersBaseline, setAnswersBaseline] = useState<CustomFieldInput[] | null>(null);
+  const awaitingAnswersBaseline = useRef(false);
+  // Räknas upp när ett utkast återställs: DynamicFieldsForm läser bara sina startvärden vid montering,
+  // så den monteras om för att visa utkastets svar i stället för de som redan stod i fälten.
+  const [restoreCount, setRestoreCount] = useState(0);
   const [editInitialFieldValues, setEditInitialFieldValues] = useState<CustomFieldInput[]>([]);
   const [isLoadingTemplate, setIsLoadingTemplate] = useState(false);
   // Bumpas när ett återställt utkast slängs så att ärendets egen mall och mallvärden laddas om.
@@ -268,6 +266,11 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
     // Utkastet ersätter formulärets värden (även mallsvaren), men "osparat" mäts fortfarande mot
     // serverversionen — fält OCH mallsvar. Finns redan en ögonblicksbild står den kvar.
     if (isEditing && freshRow && !serverSnapshotRef.current) setServerSnapshot(snapshotFromRow(freshRow));
+    // Utkastets mallsvar får aldrig bli utgångsläget: är det inte redan fastställt är det serverns svar.
+    awaitingAnswersBaseline.current = false;
+    const serverAnswers = serverSnapshotRef.current?.answers ?? [];
+    setAnswersBaseline(current => current ?? serverAnswers);
+    setRestoreCount(count => count + 1);
     setFormData(saved.formData); setSelectedTemplate(saved.selectedTemplate); setCustomFieldValues(saved.customFieldValues);
     setEditInitialFieldValues(saved.customFieldValues); imageState.setImages(saved.images); setSubmissionKey(saved.submissionKey);
     setFailedUploads(saved.failedUploads || null);
@@ -286,21 +289,27 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
     if (used.length !== imageState.images.length) imageState.setImages(used);
   }, [formData, customFieldValues, imageBusy, imageState, draft.ready]);
 
-  // Stable callback for DynamicFieldsForm to prevent unnecessary re-renders
+  // Stable callback for DynamicFieldsForm to prevent unnecessary re-renders.
+  // Första rapporten efter att ärendets mall laddats (utan återställt utkast) är DynamicFieldsForms
+  // normaliserade startvärden — det formuläret visar — och blir utgångsläget för mallsvaren.
   const handleCustomFieldsChange = useCallback((values: CustomFieldInput[]) => {
+    if (awaitingAnswersBaseline.current) {
+      awaitingAnswersBaseline.current = false;
+      setAnswersBaseline(values);
+    }
     setCustomFieldValues(values);
   }, []);
 
   // Redigering: har användaren ändrat något jämfört med versionen formuläret fylldes i från?
-  // Mallsvaren jämförs med serverns svar i ögonblicksbilden — inte med editInitialFieldValues, som efter
-  // ett återställt utkast är utkastets egna svar. null tills formuläret har fyllts i.
+  // Mallsvaren jämförs med answersBaseline (se nedan), aldrig med editInitialFieldValues, som efter ett
+  // återställt utkast är utkastets egna svar. null tills formuläret har fyllts i.
   const editDirty = useMemo(() => {
     if (!serverSnapshot) return null;
     return !sameFormValues(formData, serverSnapshot.values) ||
-      (customFieldValues.length > 0 && answersSignature(serverSnapshot.answers) !== answersSignature(customFieldValues)) ||
+      (answersBaseline !== null && answersSignature(answersBaseline) !== answersSignature(customFieldValues)) ||
       pendingFiles.length > 0 ||
       pendingChecklistItems.length > 0;
-  }, [serverSnapshot, formData, customFieldValues, pendingFiles, pendingChecklistItems]);
+  }, [serverSnapshot, formData, answersBaseline, customFieldValues, pendingFiles, pendingChecklistItems]);
 
   // Fyll i formuläret EN gång, från raden som hämtats efter monteringen. Därefter ändrar serverdata aldrig
   // formuläret: en annan version visas som en notis (foreignChange) och läses in bara när användaren väljer det.
@@ -310,6 +319,8 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
     const snapshot = snapshotFromRow(freshRow);
     setServerSnapshot(snapshot);
     setFormData(snapshot.values);
+    // Med mall fastställs utgångsläget när mallen laddats; utan mall visar formuläret inga svar.
+    setAnswersBaseline(snapshot.templateId ? null : []);
     // Show fields that already have content (Pitfall 2: existing content must always be visible)
     setShowSolution(!!snapshot.values.solution);
     setShowNotes(!!snapshot.values.notes);
@@ -356,12 +367,18 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
             fields: freshTemplateRow.fields,
           };
 
+          // DynamicFieldsForms första rapport blir utgångsläget för mallsvaren (handleCustomFieldsChange).
+          awaitingAnswersBaseline.current = true;
           setSelectedTemplate(mappedTemplate);
           // Map saved field values to initialValues for DynamicFieldsForm
           if (savedValues.length > 0) setEditInitialFieldValues(savedValues);
+        } else {
+          // Inga redigerbara mallfält visas.
+          setAnswersBaseline([]);
         }
       } catch (templateError) {
         if (isCancelled || restoredDraft.current) return;
+        setAnswersBaseline([]);
         if (import.meta.env.DEV) console.error('Error loading template:', templateError);
         // Template deleted or not accessible — show saved values as read-only legacy fields
         if (savedValues.length > 0) {
@@ -654,6 +671,7 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
           answers: customFieldValues.length > 0 ? customFieldValues : previous?.answers ?? [],
           templateId: previous?.templateId ?? null,
         });
+        setAnswersBaseline(customFieldValues);
 
         const { failedFiles, checklistFailed } = await saveExtras(id, pendingFiles, pendingChecklistItems.map(i => i.label));
 
@@ -762,7 +780,10 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
     setEditInitialFieldValues([]);
     const snapshot = serverSnapshotRef.current;
     if (isEditing && snapshot) {
-      // Tillbaka till versionen formuläret fylldes i från (inte den levande queryn), mallsvar inräknade.
+      // Tillbaka till versionen formuläret fylldes i från (inte den levande queryn), mallsvar inräknade:
+      // mallen laddas om och dess första rapport blir på nytt utgångsläget.
+      awaitingAnswersBaseline.current = false;
+      setAnswersBaseline(snapshot.templateId ? null : []);
       setFormData(snapshot.values);
       setShowSolution(!!snapshot.values.solution);
       setShowNotes(!!snapshot.values.notes);
@@ -779,7 +800,8 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
   // mallsvar inräknade. Osparade ändringar kastas bara efter bekräftelse (då raderas även utkastet);
   // ett orört formulär behåller sitt väntande utkast, som erbjuds igen efter omladdningen.
   const handleReloadLatest = async () => {
-    if (hasUnsavedChanges) {
+    // Misslyckade bilagor och väntande filer/checklistpunkter går också förlorade vid omladdningen.
+    if (hasUnsavedChanges || failedUploads || pendingFiles.length > 0 || pendingChecklistItems.length > 0) {
       if (!await confirm('Dina osparade ändringar går förlorade.', 'Läs in senaste versionen')) return;
       await clearDraft();
     }
@@ -1036,8 +1058,9 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
                     }}
                     onClear={async () => {
                       if (customFieldValues.some(v => hasVisibleText(v.fieldValue) || /<img\b/i.test(v.fieldValue)) && !await confirm('Dina ifyllda mallsvar tas bort när du rensar mallen.', 'Rensa mall')) return;
-                      if (isEditing && existingTicket && !formData.description) {
-                        setFormData(prev => ({ ...prev, description: existingTicket.description }));
+                      const savedDescription = serverSnapshotRef.current?.values.description;
+                      if (isEditing && savedDescription && !formData.description) {
+                        setFormData(prev => ({ ...prev, description: savedDescription }));
                       }
                       setSelectedTemplate(null);
                       setCustomFieldValues([]);
@@ -1115,6 +1138,7 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
                   }
                 >
                   <DynamicFieldsForm
+                    key={restoreCount}
                     requester={requester ? { name: requester.name, email: requester.email, actionLabel: 'Samma som beställaren' } : undefined}
                     disabled={isSubmitting}
                     onImageBusyChange={onImageBusyChange}
@@ -1157,8 +1181,10 @@ const TicketForm = ({ selfService = false, embedded = false, onReload }: { selfS
                   onClick={async () => {
                     if (customFieldValues.some(v => hasVisibleText(v.fieldValue) || /<img\b/i.test(v.fieldValue)) && !await confirm('Dina ifyllda mallsvar tas bort när du rensar mallen.', 'Rensa mall')) return;
                     // Restore existing description from ticket when clearing template
-                    if (isEditing && existingTicket && !formData.description) {
-                      setFormData(prev => ({ ...prev, description: existingTicket.description }));
+                    // Från versionen formuläret fylldes i från, aldrig från en senare hämtning.
+                    const savedDescription = serverSnapshotRef.current?.values.description;
+                    if (isEditing && savedDescription && !formData.description) {
+                      setFormData(prev => ({ ...prev, description: savedDescription }));
                     }
                     setSelectedTemplate(null);
                     setCustomFieldValues([]);
